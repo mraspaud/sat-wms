@@ -1,5 +1,5 @@
 """Tests for the MongoDB-backed metadata repository."""
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -79,3 +79,145 @@ async def test_layers_ignore_documents_with_a_footprint_in_another_crs(products)
     assert layer["bbox"] == "BOX(0.0 10.0, 100.0 200.0)"
 
 
+
+
+WINDOW = (datetime(2026, 12, 9, 16, 0, tzinfo=timezone.utc), datetime(2026, 12, 9, 17, 0, tzinfo=timezone.utc))
+EVERYWHERE = [-4_000_000, -4_000_000, 4_000_000, 4_000_000]
+
+
+@pytest.mark.asyncio
+async def test_map_assets_have_filename_bbox_and_srid(products):
+    await products.insert_one(make_document(uri="/data/a.tiff", bounds=(0, 10, 100, 200)))
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", EVERYWHERE, *WINDOW, src_srid=3575)
+    assert assets == [{"filename": "/data/a.tiff", "bbox": (0.0, 10.0, 100.0, 200.0), "bbox_srid": 3575}]
+    assert all(isinstance(value, float) for value in assets[0]["bbox"])
+
+
+@pytest.mark.asyncio
+async def test_map_assets_are_limited_to_the_layer_and_time_window(products):
+    await products.insert_many([
+        make_document(uri="/data/before.tiff", start_time=datetime(2026, 12, 9, 15, 59, 59)),
+        make_document(uri="/data/start.tiff", start_time=datetime(2026, 12, 9, 16, 0)),
+        make_document(uri="/data/end.tiff", start_time=datetime(2026, 12, 9, 17, 0)),
+        make_document(uri="/data/after.tiff", start_time=datetime(2026, 12, 9, 17, 0, 1)),
+        make_document(uri="/data/other.tiff", start_time=datetime(2026, 12, 9, 16, 30), productname="other"),
+    ])
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", EVERYWHERE, *WINDOW)
+    assert [asset["filename"] for asset in assets] == ["/data/end.tiff", "/data/start.tiff"]
+
+
+@pytest.mark.asyncio
+async def test_map_assets_are_ordered_newest_first(products):
+    await products.insert_many([
+        make_document(uri="/data/1.tiff", start_time=datetime(2026, 12, 9, 16, 10)),
+        make_document(uri="/data/3.tiff", start_time=datetime(2026, 12, 9, 16, 50)),
+        make_document(uri="/data/2.tiff", start_time=datetime(2026, 12, 9, 16, 30)),
+    ])
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", EVERYWHERE, *WINDOW)
+    assert [asset["filename"] for asset in assets] == ["/data/3.tiff", "/data/2.tiff", "/data/1.tiff"]
+
+
+@pytest.mark.asyncio
+async def test_map_assets_exclude_footprints_outside_the_requested_box(products):
+    await products.insert_many([
+        make_document(uri="/data/inside.tiff", bounds=(0, 0, 100, 100)),
+        make_document(uri="/data/overlapping.tiff", bounds=(90, 90, 300, 300)),
+        make_document(uri="/data/right.tiff", bounds=(200, 0, 300, 100)),
+        make_document(uri="/data/left.tiff", bounds=(-300, 0, -200, 100)),
+        make_document(uri="/data/above.tiff", bounds=(0, 200, 100, 300)),
+        make_document(uri="/data/below.tiff", bounds=(0, -300, 100, -200)),
+    ])
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", [-10, -10, 110, 110], *WINDOW, src_srid=3575)
+    assert {asset["filename"] for asset in assets} == {"/data/inside.tiff", "/data/overlapping.tiff"}
+
+
+@pytest.mark.asyncio
+async def test_map_assets_use_the_footprint_shape_and_not_only_its_bounds(products):
+    """A slanted swath has a bounding box much larger than the data."""
+    slanted = "POLYGON((0 0, 100 0, 1000 900, 1000 1000, 900 1000, 0 100, 0 0))"
+    await products.insert_one(make_document(uri="/data/slanted.tiff", bounds=(0, 0, 1000, 1000), geometry=slanted))
+    mda = MongoMetadataRepository(products)
+    in_the_empty_corner = [700, 0, 1000, 200]
+    on_the_swath = [400, 400, 600, 600]
+    assert await mda.get_map_assets("sar-ice-log", in_the_empty_corner, *WINDOW, src_srid=3575) == []
+    assert len(await mda.get_map_assets("sar-ice-log", on_the_swath, *WINDOW, src_srid=3575)) == 1
+
+
+@pytest.mark.asyncio
+async def test_map_assets_ignore_documents_without_a_usable_footprint(products):
+    await products.insert_many([
+        make_document(uri="/data/a.tiff"),
+        make_document(uri="/data/south.tiff", crs="EPSG:3031"),
+        {"uri": "/data/no-footprint.tiff", "productname": "sar-ice-log", "start_time": datetime(2026, 12, 9, 16, 30)},
+    ])
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", EVERYWHERE, *WINDOW)
+    assert [asset["filename"] for asset in assets] == ["/data/a.tiff"]
+
+
+# Svalbard, roughly: a box in the footprint CRS (EPSG:3575) and where it is in longitude/latitude.
+SVALBARD_3575 = (100_000.0, -1_400_000.0, 400_000.0, -1_100_000.0)
+
+
+@pytest.mark.asyncio
+async def test_map_assets_reproject_a_request_made_in_another_crs(products):
+    await products.insert_one(make_document(uri="/data/svalbard.tiff", bounds=SVALBARD_3575))
+    mda = MongoMetadataRepository(products)
+    over_svalbard = [12.0, 77.5, 22.0, 79.5]
+    over_greenland = [-50.0, 70.0, -30.0, 75.0]
+    assert len(await mda.get_map_assets("sar-ice-log", over_svalbard, *WINDOW, src_srid=4326)) == 1
+    assert await mda.get_map_assets("sar-ice-log", over_greenland, *WINDOW, src_srid=4326) == []
+
+
+@pytest.mark.asyncio
+async def test_map_assets_report_the_bbox_in_the_crs_of_the_request(products):
+    await products.insert_one(make_document(uri="/data/svalbard.tiff", bounds=SVALBARD_3575))
+    mda = MongoMetadataRepository(products)
+    (asset,) = await mda.get_map_assets("sar-ice-log", [12.0, 77.5, 22.0, 79.5], *WINDOW, src_srid=4326)
+    assert asset["bbox_srid"] == 4326
+    min_lon, min_lat, max_lon, max_lat = asset["bbox"]
+    assert 13.0 < min_lon < 15.5
+    assert 76.5 < min_lat < 77.5
+    assert 25.0 < max_lon < 30.0
+    assert 79.5 < max_lat < 80.5
+
+
+@pytest.mark.asyncio
+async def test_map_assets_follow_the_curved_edges_of_a_reprojected_request(products):
+    """Around the pole a lon/lat box is a ring sector: its edges must not be cut straight."""
+    # Just north of the 70N parallel at 15E: inside the request, but outside the straight chord
+    # joining its two southern corners (at 0E and 30E).
+    await products.insert_one(
+        make_document(uri="/data/arc.tiff", bounds=(185_000, -2_190_000, 200_000, -2_160_000)))
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", [0.0, 70.0, 30.0, 80.0], *WINDOW, src_srid=4326)
+    assert len(assets) == 1
+
+
+@pytest.mark.asyncio
+async def test_map_assets_survive_a_request_that_cannot_be_reprojected(products):
+    """A whole-world request has no sensible outline in a polar projection: fall back to time filtering."""
+    await products.insert_one(make_document(uri="/data/a.tiff", bounds=SVALBARD_3575))
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", [-180.0, -90.0, 180.0, 90.0], *WINDOW, src_srid=4326)
+    assert [asset["filename"] for asset in assets] == ["/data/a.tiff"]
+
+
+@pytest.mark.parametrize(("uri", "filename"), [
+    ("/data/scene.tiff", "/data/scene.tiff"),
+    ("file:///data/scene.tiff", "/data/scene.tiff"),
+    ("ssh://lxserv1863.smhi.se/san1/polar_out/scene.tiff", "/san1/polar_out/scene.tiff"),
+    ("s3://bucket/key/scene.tiff", "s3://bucket/key/scene.tiff"),
+    ("https://example.com/scene.tiff", "https://example.com/scene.tiff"),
+])
+@pytest.mark.asyncio
+async def test_map_assets_turn_recorded_uris_into_readable_filenames(products, uri, filename):
+    """pytroll-db records local files as ssh://host/path, the server reads them from the path."""
+    await products.insert_one(make_document(uri=uri))
+    mda = MongoMetadataRepository(products)
+    (asset,) = await mda.get_map_assets("sar-ice-log", EVERYWHERE, *WINDOW)
+    assert asset["filename"] == filename

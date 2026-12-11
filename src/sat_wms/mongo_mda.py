@@ -17,6 +17,13 @@ messages published by trollflow2 (for example by pytroll-db). The fields used ar
 The footprint is expected to be precomputed in the working projection of the server
 (``footprint_crs``), documents with a footprint in another projection are ignored.
 """
+import math
+from functools import lru_cache
+from urllib.parse import urlparse
+
+import shapely
+from pyproj import CRS, Transformer
+from shapely.geometry import box
 
 DEFAULT_FOOTPRINT_CRS = "EPSG:3575"
 
@@ -62,3 +69,82 @@ class MongoMetadataRepository:
             projection={"start_time": True},
         )
         return newest["start_time"] if newest else None
+
+    async def get_map_assets(self, layer_name, bbox_list, start_dt, end_dt, src_srid=3575):
+        """Return assets (filename + bbox) of granules intersecting the bbox within the time window."""
+        request_crs = f"EPSG:{src_srid}"
+        query = {
+            "productname": layer_name,
+            "start_time": {"$gte": start_dt, "$lte": end_dt},
+            "footprint.crs": self._footprint_crs,
+        }
+        requested = _reproject_box(bbox_list, request_crs, self._footprint_crs)
+        if requested is not None:
+            minx, miny, maxx, maxy = requested.bounds
+            query.update({
+                "footprint.minx": {"$lte": maxx}, "footprint.maxx": {"$gte": minx},
+                "footprint.miny": {"$lte": maxy}, "footprint.maxy": {"$gte": miny},
+            })
+            shapely.prepare(requested)
+        cursor = self._collection.find(query, projection={"uri": True, "footprint.geometry": True},
+                                       sort=[("start_time", -1)])
+        assets = []
+        async for document in cursor:
+            footprint = shapely.from_wkt(document["footprint"]["geometry"])
+            if requested is not None and not requested.intersects(footprint):
+                continue
+            bbox = _bounds_in(footprint, self._footprint_crs, request_crs)
+            if bbox is None:
+                continue
+            assets.append({"filename": uri_to_filename(document["uri"]), "bbox": bbox, "bbox_srid": src_srid})
+        return assets
+
+
+def uri_to_filename(uri):
+    """Turn a recorded URI into something the server can open.
+
+    Local files are recorded either as plain paths or, by pytroll-db, as ``ssh://host/path``:
+    those are read from the path. Remote URIs (s3, https...) are kept as they are.
+    """
+    parsed = urlparse(uri)
+    if parsed.scheme in ("", "file", "ssh"):
+        return parsed.path
+    return uri
+
+
+@lru_cache(maxsize=64)
+def _transformer(src_crs, dst_crs):
+    return Transformer.from_crs(src_crs, dst_crs, always_xy=True)
+
+
+def _reproject_box(bbox, src_crs, dst_crs):
+    """Reproject a bounding box to a polygon in another CRS, or None if it has no sensible outline there.
+
+    The edges are densified first, so that edges that get curved by the reprojection
+    (e.g. parallels in a polar projection) are followed faithfully.
+    """
+    outline = box(*bbox)
+    if src_crs == dst_crs:
+        return outline
+    segment_length = 1.0 if CRS.from_user_input(src_crs).is_geographic else 1e5
+    outline = shapely.segmentize(outline, segment_length)
+    transformer = _transformer(src_crs, dst_crs)
+    coords = shapely.get_coordinates(outline)
+    xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
+    if not (all(map(math.isfinite, xs)) and all(map(math.isfinite, ys))):
+        return None
+    reprojected = shapely.make_valid(shapely.Polygon(list(zip(xs, ys, strict=True))))
+    return None if reprojected.is_empty else reprojected
+
+
+def _bounds_in(geometry, src_crs, dst_crs):
+    """Bounds (minx, miny, maxx, maxy) of the vertices of a geometry in another CRS, None if not computable."""
+    coords = shapely.get_coordinates(geometry)
+    xs, ys = coords[:, 0], coords[:, 1]
+    if src_crs != dst_crs:
+        xs, ys = _transformer(src_crs, dst_crs).transform(xs, ys)
+    points = [(x, y) for x, y in zip(xs, ys, strict=True) if math.isfinite(x) and math.isfinite(y)]
+    if not points:
+        return None
+    xs, ys = zip(*points, strict=True)
+    return float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))
