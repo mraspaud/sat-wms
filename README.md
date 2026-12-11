@@ -1,6 +1,6 @@
 # sat-wms
 
-OGC WMS 1.3.0 and WMTS 1.0.0 server for time-based EO satellite data, backed by PostGIS or CSV.
+OGC WMS 1.3.0 and WMTS 1.0.0 server for time-based EO satellite data, backed by PostGIS, MongoDB or CSV.
 
 Serves `GetCapabilities`, `GetMap` (WMS), and `GetTile` (WMTS) requests over a `public.products_viirs` PostGIS table. `GetMap`/`GetTile` composite Cloud-Optimized GeoTIFFs (COGs) newest-first into a single PNG or WebP tile.
 
@@ -69,6 +69,48 @@ uv run --group scripts python scripts/make_csv.py \
 SAT_WMS_DATABASE_URL=catalogue.csv uv run fastapi dev main.py
 ```
 
+### With MongoDB
+
+Set the database URL to a `mongodb://` (or `mongodb+srv://`) URL that names the database:
+
+```bash
+SAT_WMS_DATABASE_URL=mongodb://localhost:27017/satellite \
+SAT_WMS_MONGODB_COLLECTION=products \
+uv run fastapi dev main.py
+```
+
+The collection holds one document per product file, as recorded from the posttroll messages that
+trollflow2 publishes (for example with [pytroll-db](https://github.com/pytroll/pytroll-db)). The
+server reads these fields and ignores the rest:
+
+```json
+{
+  "uri": "/data/20261209_161417-RS02-ScanSARWide-sar-ice-log.tiff",
+  "productname": "sar-ice-log",
+  "start_time": "2026-12-09T16:14:17.418Z",
+  "footprint": {
+    "crs": "EPSG:3575",
+    "minx": 53000.0, "miny": -3180000.0, "maxx": 640000.0, "maxy": -2580000.0,
+    "geometry": "POLYGON((...))"
+  }
+}
+```
+
+- `productname` is the layer name and `start_time` (a date, in UTC) the granule time.
+- `uri` is opened as a local path when it is a plain path, `file://` or `ssh://host/path` (the form
+  pytroll-db records); other schemes such as `s3://` are passed on unchanged.
+- `footprint` is the outline of the data, precomputed in the projection given by
+  `SAT_WMS_FOOTPRINT_CRS`: its bounds as numbers and its shape as WKT. Documents without a
+  footprint, or with one in another projection, are ignored. The
+  [trollflow2-footprint](https://github.com/mraspaud/trollflow2-footprint) plugin adds this block
+  to the messages.
+
+The server only reads from the collection. For speed, create this index once:
+
+```js
+db.products.createIndex({productname: 1, start_time: -1})
+```
+
 ### Development (PostGIS)
 
 Hot-reloads on source changes; logs requests to the console.
@@ -128,7 +170,9 @@ All settings are read from environment variables at startup with the prefix `SAT
 
 | Variable | Default | Description |
 |---|---|---|
-| `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string |
+| `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string, `mongodb://` URL, or path to a `.csv` catalogue |
+| `SAT_WMS_MONGODB_COLLECTION` | `products` | Collection holding the product documents when the database URL is a MongoDB one |
+| `SAT_WMS_FOOTPRINT_CRS` | `EPSG:3575` | Projection the footprints of the MongoDB documents must be in |
 | `SAT_WMS_BASE_URL` | `http://localhost:8000` | Public base URL included in `OnlineResource` |
 | `SAT_WMS_WMS_TITLE` | `Sat-WMS` | Base service title in GetCapabilities (duration suffix appended automatically) |
 | `SAT_WMS_GRANULE_INTERVAL` | `5m` | Granule repeat cycle (`5m`, `10m`, `15m`, `1h`, …) |
@@ -166,7 +210,7 @@ export SAT_WMS_TILE_CACHE_ENTRIES="512"
 
 ## Testing
 
-The test suite uses a CSV-backed stub repository so no database is required.
+The test suite uses a CSV-backed stub repository so no database is required. The MongoDB tests need a real server: they start a `mongod` found on the `PATH`, or use the one at `SAT_WMS_TEST_MONGODB_URL`, and are skipped when neither is available.
 
 ```bash
 # Run all tests
