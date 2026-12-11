@@ -14,6 +14,8 @@ dependencies = [
     "h2>=4.3.0",
     "shapely>=2.1.2",
     "async-lru>=2.3.0",
+    "pymongo>=4.13",
+    "pyproj>=3.7",
 ]
 dynamic = ["version"]
 

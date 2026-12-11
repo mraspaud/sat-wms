@@ -1,7 +1,16 @@
 """Shared test fixtures."""
+import os
+import shutil
+import socket
+import subprocess
+import time
+import uuid
+
 import numpy as np
 import pytest
+import pytest_asyncio
 import rasterio
+from pymongo import AsyncMongoClient, MongoClient
 from rasterio.crs import CRS
 from rasterio.transform import from_bounds
 
@@ -45,3 +54,64 @@ def synth_mda(test_tif):
             return [{"filename": self.path, "bbox": (-1320000.0, -2781000.0, 569250.0, 245250.0), "bbox_srid": 3575}]
 
     return SyntheticMDA(test_tif)
+
+
+# MongoDB fixtures.
+# The tests need a MongoDB server. Either point ``SAT_WMS_TEST_MONGODB_URL`` at a
+# running one, or have a ``mongod`` executable on the PATH (one is then started in
+# a temporary directory). The tests are skipped when neither is available.
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _wait_until_up(url, timeout=30):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with MongoClient(url, serverSelectionTimeoutMS=500) as client:
+                client.admin.command("ping")
+            return
+        except Exception:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+
+
+@pytest.fixture(scope="session")
+def mongodb_url(tmp_path_factory):
+    """URL of a MongoDB server to test against."""
+    url = os.environ.get("SAT_WMS_TEST_MONGODB_URL")
+    if url:
+        yield url
+        return
+    mongod = shutil.which("mongod")
+    if mongod is None:
+        pytest.skip("No MongoDB available: set SAT_WMS_TEST_MONGODB_URL or put mongod on the PATH")
+    port = _free_port()
+    dbpath = tmp_path_factory.mktemp("mongod")
+    proc = subprocess.Popen(  # noqa: S603
+        [mongod, "--dbpath", str(dbpath), "--port", str(port), "--bind_ip", "127.0.0.1", "--nounixsocket"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    url = f"mongodb://127.0.0.1:{port}"
+    try:
+        _wait_until_up(url)
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+@pytest_asyncio.fixture
+async def products(mongodb_url):
+    """Empty MongoDB collection, dropped after the test."""
+    async with AsyncMongoClient(mongodb_url) as client:
+        collection = client["sat_wms_test"][f"products_{uuid.uuid4().hex}"]
+        try:
+            yield collection
+        finally:
+            await collection.drop()
