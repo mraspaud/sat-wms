@@ -28,6 +28,14 @@ async def lifespan(app: FastAPI):
     if conn_str.endswith(".csv"):
         app.state.mda = make_mda(conn_str)
         yield
+    elif conn_str.startswith(("mongodb://", "mongodb+srv://")):
+        from pymongo import AsyncMongoClient  # noqa: PLC0415
+
+        from sat_wms.mongo_mda import MongoMetadataRepository  # noqa: PLC0415
+        async with AsyncMongoClient(conn_str) as client:
+            collection = client.get_default_database()[config.get("mongodb_collection")]
+            app.state.mda = MongoMetadataRepository(collection, footprint_crs=config.get("footprint_crs"))
+            yield
     else:
         from psycopg_pool import AsyncConnectionPool  # noqa: PLC0415
 
