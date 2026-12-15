@@ -138,3 +138,54 @@ def test_tile_cache_put_is_atomic(tmp_path):
         t.join()
 
     assert not errors, errors[0]
+
+
+from sat_wms.tile_cache import TileCache  # noqa: E402
+
+
+def _count_scans(monkeypatch):
+    """Count how often the cache directory gets walked."""
+    from sat_wms import tile_cache
+    scans = []
+    real = tile_cache._scan
+
+    def counting(root):
+        scans.append(root)
+        return real(root)
+
+    monkeypatch.setattr(tile_cache, "_scan", counting)
+    return scans
+
+
+def test_tile_cache_does_not_walk_the_directory_on_every_write(tmp_path, monkeypatch):
+    """A new cache object is made for each request: the bookkeeping must outlive it."""
+    scans = _count_scans(monkeypatch)
+    for i in range(50):
+        TileCache(cache_dir=str(tmp_path), max_size_mb=10).put("layer", "tms", 1, 0, i, "key", "png", b"x" * 1000)
+    assert len(scans) <= 1
+
+
+def test_tile_cache_keeps_evicting_without_walking_the_directory_again(tmp_path, monkeypatch):
+    """A full cache is over its limit at every write: that must not mean a walk per write."""
+    scans = _count_scans(monkeypatch)
+    tile = b"x" * 100_000
+    for i in range(30):  # 3 MB into a 1 MB cache
+        TileCache(cache_dir=str(tmp_path), max_size_mb=1).put("layer", "tms", 1, 0, i, "key", "png", tile)
+        assert sum(f.stat().st_size for f in tmp_path.rglob("*.png")) <= 1024 * 1024
+    assert len(scans) <= 4  # noqa: PLR2004
+    assert (tmp_path / "layer" / "tms" / "1" / "0" / "29_key.png").exists()
+    assert not (tmp_path / "layer" / "tms" / "1" / "0" / "0_key.png").exists()
+
+
+def test_tile_cache_notices_tiles_written_by_another_process(tmp_path, monkeypatch):
+    """Two servers may share a cache directory: the size is measured again now and then."""
+    from sat_wms import tile_cache
+    now = [1000.0]
+    monkeypatch.setattr(tile_cache.time, "monotonic", lambda: now[0])
+    TileCache(cache_dir=str(tmp_path), max_size_mb=1).put("layer", "tms", 1, 0, 0, "key", "png", b"x" * 1000)
+    other = tmp_path / "layer" / "tms" / "2" / "0"
+    other.mkdir(parents=True)
+    (other / "0_key.png").write_bytes(b"x" * 2_000_000)
+    now[0] += tile_cache._RESCAN_SECONDS + 1
+    TileCache(cache_dir=str(tmp_path), max_size_mb=1).put("layer", "tms", 1, 0, 1, "key", "png", b"x" * 1000)
+    assert sum(f.stat().st_size for f in tmp_path.rglob("*.png")) <= 1024 * 1024

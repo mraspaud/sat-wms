@@ -1,8 +1,11 @@
 """Disk-based tile cache for WMTS rendered tiles."""
+import heapq
 import os
 import re
 import tempfile
 import time
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-]+$")
@@ -69,31 +72,75 @@ class TileCache:
             Path(tmp).unlink(missing_ok=True)
             raise
         if self._max_size_bytes:
-            self._evict()
+            self._keep_within_limit(len(data))
 
-    def _evict(self) -> None:
-        """Delete least-recently-used tiles until total cache size is under the cap."""
-        root = Path(self._dir)
-        entries = []
-        total = 0
-        for f in root.rglob("*"):
-            if not f.is_file() or f.suffix == ".tmp":
+    def _keep_within_limit(self, written: int) -> None:
+        """Account for the bytes just written and delete least-recently-used tiles while over the size cap.
+
+        The directory is only walked to (re)measure the cache: on first use, every
+        `_RESCAN_SECONDS` (other processes may share the directory), and when the remembered
+        oldest tiles run out. Between walks the size is kept up to date from the writes.
+        """
+        usage = _USAGE.get(self._dir)
+        if usage is None or time.monotonic() - usage.measured_at > _RESCAN_SECONDS:
+            usage = _USAGE[self._dir] = _measure(self._dir)
+        else:
+            usage.size += written
+
+        measured_again = False
+        while usage.size > self._max_size_bytes:
+            if not usage.oldest:
+                if measured_again:
+                    break
+                usage = _USAGE[self._dir] = _measure(self._dir)
+                measured_again = True
                 continue
+            mtime, size, path = usage.oldest.popleft()
             try:
-                st = f.stat()
+                if path.stat().st_mtime != mtime:
+                    continue  # used since it was listed: no longer among the least recently used
+                path.unlink()
             except FileNotFoundError:
-                continue
-            entries.append((st.st_mtime, st.st_size, f))
-            total += st.st_size
-
-        if total <= self._max_size_bytes:
-            return
-
-        entries.sort()  # oldest mtime first
-        for _mtime, size, f in entries:
-            if total <= self._max_size_bytes:
-                break
-            f.unlink(missing_ok=True)
-            total -= size
+                pass
+            usage.size -= size
 
 
+@dataclass
+class _Usage:
+    """What is known about a cache directory since it was last walked."""
+
+    size: int
+    oldest: deque
+    measured_at: float
+
+
+# Per cache directory: TileCache objects are short-lived (one per request), the bookkeeping is not.
+_USAGE: dict[str, _Usage] = {}
+
+# How long the size of a cache directory is trusted before it is measured again.
+_RESCAN_SECONDS = 600
+
+# How many of the least-recently-used tiles are remembered from a walk, as candidates for eviction.
+_REMEMBERED_OLDEST = 10_000
+
+
+def _measure(cache_dir: str) -> _Usage:
+    total, entries = _scan(Path(cache_dir))
+    return _Usage(size=total, oldest=deque(heapq.nsmallest(_REMEMBERED_OLDEST, entries, key=lambda e: e[:2])),
+                  measured_at=time.monotonic())
+
+
+def _scan(root: Path) -> tuple[int, list]:
+    """Walk the cache directory: return its total size and its (mtime, size, path) entries."""
+    entries = []
+    total = 0
+    for f in root.rglob("*"):
+        if not f.is_file() or f.suffix == ".tmp":
+            continue
+        try:
+            st = f.stat()
+        except FileNotFoundError:
+            continue
+        entries.append((st.st_mtime, st.st_size, f))
+        total += st.st_size
+    return total, entries
