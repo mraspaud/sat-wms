@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from sat_wms.capabilities import generate_capabilities
-from sat_wms.config import config, get_cors_allow_origins, get_supported_crs
+from sat_wms.config import config, get_allowed_durations, get_cors_allow_origins, get_supported_crs
 from sat_wms.local_mda import make_mda
 from sat_wms.rendering import RenderOptions, format_from_params
 from sat_wms.time_utils import parse_duration
@@ -36,7 +36,8 @@ async def lifespan(app: FastAPI):
             yield
 
 
-app = FastAPI(title=config.get("wms_title"), lifespan=lifespan)
+# The generated API documentation describes nothing an OGC client needs, so it is not served.
+app = FastAPI(title=config.get("wms_title"), lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(CORSMiddleware, allow_origins=get_cors_allow_origins(), allow_methods=["GET"])
 
 
@@ -139,7 +140,7 @@ async def wms_endpoint(duration_str: str, request: Request):
             except CRSError as exc:
                 return _wms_exception(str(exc), code="InvalidCRS")
             except WmsRequestError as exc:
-                return _wms_exception(str(exc))
+                return _wms_exception(str(exc), code=exc.code)
             except Exception:
                 logger.exception("GetMap failed")
                 return _wms_exception("An internal server error occurred.")
@@ -181,6 +182,9 @@ async def _dispatch_get_tile(
 
 def _duration(duration_str: str) -> timedelta:
     """Turn the duration prefix of the URL into a time window length, or answer 404 if it cannot be served."""
+    allowed = get_allowed_durations()
+    if allowed and duration_str not in allowed:
+        raise HTTPException(status_code=404, detail="Unknown time window.")
     try:
         return parse_duration(duration_str)
     except OverflowError as exc:

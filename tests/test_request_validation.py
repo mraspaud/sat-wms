@@ -64,3 +64,51 @@ def test_getmap_accepts_a_view_much_wider_than_the_data(client, bbox):
 def test_a_duration_too_long_to_represent_is_not_found(client, path):
     res = client.get("/99999999999999d" + path, params={"REQUEST": "GetCapabilities"} if len(path) < 6 else {})  # noqa: PLR2004
     assert res.status_code == 404
+
+
+ALL_ENDPOINTS = [
+    ("/{}/", {"REQUEST": "GetCapabilities"}),
+    ("/{}/", GETMAP),
+    ("/{}/wmts", {"REQUEST": "GetCapabilities"}),
+    ("/{}/wmts/overview/NorthPolarLAEAEurope/1/0/0", {}),
+]
+
+
+@pytest.mark.parametrize(("path", "params"), ALL_ENDPOINTS)
+def test_only_the_allowed_durations_are_served_when_some_are_configured(client, path, params):
+    from sat_wms.config import config
+    with config.set(allowed_durations=["48h", "30d"]):
+        assert client.get(path.format("48h"), params=params).status_code == 200
+        assert client.get(path.format("30d"), params=params).status_code == 200
+        assert client.get(path.format("49h"), params=params).status_code == 404
+        assert client.get(path.format("100000d"), params=params).status_code == 404
+        assert client.get(path.format("anything"), params=params).status_code == 404
+
+
+def test_allowed_durations_can_be_given_as_a_comma_separated_string(client):
+    from sat_wms.config import config
+    with config.set(allowed_durations="48h, 30d"):
+        assert client.get("/30d/", params={"REQUEST": "GetCapabilities"}).status_code == 200
+        assert client.get("/2h/", params={"REQUEST": "GetCapabilities"}).status_code == 404
+
+
+def test_any_duration_is_served_when_none_are_configured(client):
+    assert client.get("/49h/", params={"REQUEST": "GetCapabilities"}).status_code == 200
+
+
+def test_getmap_in_a_crs_that_is_not_supported_is_an_invalid_crs_exception(client):
+    res = client.get("/48h/", params=GETMAP | {"CRS": "EPSG:32633"})
+    assert res.status_code == 400
+    assert 'code="InvalidCRS"' in res.text
+
+
+def test_getmap_crs_is_matched_whatever_its_case(client):
+    assert client.get("/48h/", params=GETMAP | {"CRS": "epsg:3575"}).status_code == 200
+
+
+@pytest.mark.parametrize("url", ["/docs", "/redoc", "/openapi.json"])
+def test_the_interactive_api_documentation_is_not_served(client, url):
+    res = client.get(url)
+    assert "swagger" not in res.text.lower()
+    assert "redoc" not in res.text.lower()
+    assert "openapi" not in res.text.lower()

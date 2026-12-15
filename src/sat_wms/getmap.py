@@ -13,7 +13,7 @@ from fastapi import Response
 from rasterio.crs import CRS
 from rio_tiler.models import ImageData
 
-from sat_wms.config import config
+from sat_wms.config import config, get_supported_crs
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
     MEDIA_TYPES,
@@ -33,6 +33,11 @@ from sat_wms.time_utils import parse_time_window
 
 class WmsRequestError(ValueError):
     """Raised for invalid or out-of-range WMS GetMap parameters."""
+
+    def __init__(self, message: str, code: str | None = None):
+        """Keep the optional WMS exception code next to the message."""
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass
@@ -103,6 +108,9 @@ def _parse_params(params: dict) -> WmsParams:
         srid = int(crs.split(":")[1])
     except (KeyError, ValueError, IndexError) as exc:
         raise WmsRequestError(f"Missing or malformed required parameter: {exc}") from exc
+    if crs.upper() not in (supported.upper() for supported in get_supported_crs()):
+        raise WmsRequestError("CRS is not one of the coordinate reference systems of this service.", code="InvalidCRS")
+    crs = crs.upper()
     bbox = _parse_bbox(params)
 
     # WMS 1.3.0 uses CRS-defined axis order. Geographic CRS like EPSG:4326 are

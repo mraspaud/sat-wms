@@ -24,6 +24,9 @@ config = Config("sat_wms", defaults=[{
     "snapshot_count": 7,
     "layer_name_prefix": "",
     "max_map_pixels": 8192,
+    # Time windows (the duration prefix of the URLs) that may be requested, e.g. ["48h", "30d"].
+    # Empty: any duration is served, and clients decide how much of the archive a request spans.
+    "allowed_durations": [],
     "cors_allow_origins": ["*"],
 }])
 
@@ -36,6 +39,17 @@ def get_supported_crs() -> list[str]:
     if isinstance(value, str):
         return [item.strip() for item in value.split(",") if item.strip()]
     return list(value) if value else _DEFAULT_CRS
+
+
+def get_allowed_durations() -> list[str]:
+    """Return the durations that may be requested (empty: any), accepting lists and comma-separated strings."""
+    return _as_list(config.get("allowed_durations"))
+
+
+def _as_list(value) -> list[str]:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return list(value) if value else []
 
 
 def get_cors_allow_origins() -> list[str]:
