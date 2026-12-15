@@ -186,6 +186,10 @@ All settings are read from environment variables at startup with the prefix `SAT
 | `SAT_WMS_SNAPSHOT_STEP` | `24h` | Step between historical snapshots in `stepped` mode (e.g. `12h`, `24h`, `48h`) |
 | `SAT_WMS_SNAPSHOT_COUNT` | `7` | Number of historical snapshots advertised in `stepped` mode |
 | `SAT_WMS_LAYER_NAME_PREFIX` | *(empty)* | String prepended to every layer name in GetCapabilities (e.g. `"Sentinel-1 SAR "`). Stripped from inbound layer names on GetMap/GetTile. |
+| `SAT_WMS_ALLOWED_DURATIONS` | *(any)* | Comma-separated time windows that may be requested, e.g. `48h,30d`. Other `{duration}` prefixes get a 404. Leave empty to serve any duration. |
+| `SAT_WMS_DATA_ROOTS` | *(anywhere)* | Comma-separated directories the catalogued files must lie under, e.g. `/data/imagery`. Entries elsewhere (other paths, links leading out, remote URLs) are skipped and logged. Leave empty to open whatever the catalogue names. |
+| `SAT_WMS_MAX_MAP_PIXELS` | `8192` | Largest `WIDTH` or `HEIGHT` accepted by GetMap. The default fits an 8K screen (7680×4320). |
+| `SAT_WMS_MAX_WAITING_RENDERS` | `0` *(unbounded)* | How many requests may wait for a render slot (there is one slot per CPU core). Further requests get a 503 with `Retry-After: 1` instead of queueing. |
 
 `supported_crs` (list of EPSG codes) can only be set via a YAML config file — environment variables do not support lists. Place the file at one of the standard donfig search paths:
 
@@ -207,6 +211,39 @@ export SAT_WMS_WMS_TITLE="My Satellite WMS"
 export SAT_WMS_GRANULE_INTERVAL="5m"
 export SAT_WMS_TILE_CACHE_ENTRIES="512"
 ```
+
+## Exposing the server
+
+By default the server trusts its clients and its catalogue: any time window can be requested, and any file the
+catalogue names is opened. Before making it reachable from outside, set at least these:
+
+```bash
+export SAT_WMS_ALLOWED_DURATIONS="48h"            # the windows you actually publish
+export SAT_WMS_DATA_ROOTS="/data/imagery"         # where the imagery lives
+export SAT_WMS_TILE_CACHE_MAX_SIZE_MB="20000"     # if the disk tile cache is enabled
+export SAT_WMS_MAX_WAITING_RENDERS="200"          # shed load instead of queueing without end
+```
+
+- **Time windows:** without `SAT_WMS_ALLOWED_DURATIONS` a client can ask for `/100000d/` and make a single request
+  span the whole archive.
+- **Files:** catalogues are usually filled from messages nobody authenticates. With `SAT_WMS_DATA_ROOTS` set, an
+  entry pointing at another file or at a URL is never opened. Give the server's database user read-only access too.
+- **Image size:** GetMap memory grows with the image size, not with the number of scenes: an 8192×8192 image needs
+  about 1.4 GB while it is rendered, and as many renders run at once as there are CPU cores. Lower
+  `SAT_WMS_MAX_MAP_PIXELS` if that is more memory than the machine has; 4096 needs about a third of it.
+- **Abandoned requests:** map clients cancel the requests they no longer need when the view moves. A request whose
+  client has closed the connection is dropped when its turn to render comes (logged with status 499), and a GetMap in
+  progress stops between batches of scenes. The proxy in front must pass the disconnect on (nginx does unless
+  `proxy_ignore_client_abort` is on).
+- **Overload:** with `SAT_WMS_MAX_WAITING_RENDERS` set, requests beyond that many waiting ones are answered 503 at
+  once, so the server stays responsive under a flood. Pick a value well above what one viewer sends in a burst (a
+  screenful of tiles is a hundred or more requests); limiting each client is the proxy's job.
+- **Front it with a proxy:** bind the server to `127.0.0.1` and let a reverse proxy (e.g. nginx) terminate TLS, limit
+  request rates and cache responses by full URL. WMTS tiles are cheap and cacheable; expose only the `/{duration}/wmts`
+  paths if outside clients do not need WMS.
+
+Requests with a malformed `TIME` or `BBOX`, an unsupported `CRS` or an oversized image get a 400. A `BBOX` may be as
+wide as a client likes: only non-finite values are refused.
 
 ## Testing
 

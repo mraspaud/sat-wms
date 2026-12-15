@@ -1,6 +1,8 @@
 """Shared tile-rendering infrastructure (thread pool, semaphore, image helpers)."""
 import asyncio
+import contextlib
 import functools
+import logging
 import os
 import struct
 import warnings
@@ -13,7 +15,7 @@ import numpy as np
 from fastapi import Response
 from rio_tiler.models import ImageData
 
-from sat_wms.config import config
+from sat_wms.config import config, get_data_roots
 from sat_wms.time_utils import floor_dt, parse_interval_min
 
 # GDAL performance hints for Cloud-Optimized GeoTIFFs.
@@ -35,6 +37,65 @@ READ_POOL = ThreadPoolExecutor(max_workers=os.cpu_count() * 4)
 
 # Limit concurrent renders to prevent READ_POOL starvation under high load.
 RENDER_SEM = asyncio.Semaphore(os.cpu_count())
+
+# Requests currently waiting for a render slot.
+_waiting = 0
+
+
+class RenderRefusedError(Exception):
+    """A request is not going to be rendered; `response` is what to answer instead."""
+
+    status_code = 500
+    headers: dict = {}
+
+    @property
+    def response(self) -> Response:
+        """The response that tells the client (or the access log) why nothing was rendered."""
+        return Response(status_code=self.status_code, headers=dict(self.headers))
+
+
+class ClientGoneError(RenderRefusedError):
+    """The client closed the connection: nobody is waiting for the image any more."""
+
+    status_code = 499  # "client closed request", as nginx logs it
+
+
+class ServerBusyError(RenderRefusedError):
+    """Too many requests are already waiting for a render slot."""
+
+    status_code = 503
+    headers = {"Retry-After": "1", "Cache-Control": "no-store"}
+
+
+async def ensure_wanted(client_gone) -> None:
+    """Raise ClientGoneError if `client_gone` (an async callable, or None for "cannot tell") says the client left."""
+    if client_gone is not None and await client_gone():
+        raise ClientGoneError
+
+
+@contextlib.asynccontextmanager
+async def render_slot(client_gone=None):
+    """Wait for one of the render slots, and hold it for the duration of the block.
+
+    Map clients cancel the requests they no longer need when the view moves, and close the
+    connection. A request whose client has left by the time a slot is free is dropped
+    (ClientGoneError) instead of rendered. When `max_waiting_renders` requests are already
+    waiting, the request is turned away at once (ServerBusyError) rather than queued.
+    """
+    global _waiting  # noqa: PLW0603
+    limit = int(config.get("max_waiting_renders") or 0)
+    if limit and RENDER_SEM.locked() and _waiting >= limit:
+        raise ServerBusyError
+    _waiting += 1
+    try:
+        await RENDER_SEM.acquire()
+    finally:
+        _waiting -= 1
+    try:
+        await ensure_wanted(client_gone)
+        yield
+    finally:
+        RENDER_SEM.release()
 
 TILE_FORMATS: dict[str, str] = {"image/png": "PNG", "image/webp": "WEBP"}
 MEDIA_TYPES: dict[str, str] = {"PNG": "image/png", "WEBP": "image/webp"}
@@ -93,6 +154,32 @@ def range_probe_response(data_available: bool, media_type: str, headers: dict | 
     if headers:
         probe_headers = {**headers, **probe_headers}
     return Response(content=b"\x00", status_code=206, media_type=media_type, headers=probe_headers)
+
+
+def allowed_assets(assets: list) -> list:
+    """Keep the assets whose file lies under one of the configured data directories.
+
+    The catalogue is filled from messages the server cannot vouch for, so with ``data_roots``
+    set, entries pointing anywhere else (other local files, links leading out, remote URLs)
+    are left out and reported. Without ``data_roots`` every asset is kept.
+    """
+    roots = [os.path.realpath(root) for root in get_data_roots()]
+    if not roots:
+        return assets
+    kept = []
+    for asset in assets:
+        if _is_under(asset["filename"], roots):
+            kept.append(asset)
+        else:
+            logging.getLogger(__name__).warning("Outside the data roots, skipping: %r", asset["filename"])
+    return kept
+
+
+def _is_under(filename: str, roots: list[str]) -> bool:
+    if not os.path.isabs(filename):
+        return False
+    resolved = os.path.realpath(filename)
+    return any(os.path.commonpath([resolved, root]) == root for root in roots)
 
 
 def read_cog(fp: str, dst_crs, read, *, tms=None):

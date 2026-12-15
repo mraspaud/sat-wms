@@ -9,12 +9,15 @@ def parse_duration(s: str) -> timedelta:
     """Parse a duration string like '30m', '2h', '1d' into a timedelta.
 
     Falls back to 1 hour for unrecognised formats.
+
+    Raises:
+        OverflowError: if the duration is too long to be represented.
     """
     m = _DURATION_RE.fullmatch(s)
     if not m:
         return timedelta(hours=1)
     value, unit = int(m.group(1)), m.group(2)
-    return {"m": timedelta(minutes=value), "h": timedelta(hours=value), "d": timedelta(days=value)}[unit]
+    return timedelta(**{{"m": "minutes", "h": "hours", "d": "days"}[unit]: value})
 
 
 def parse_interval_min(s: str) -> int:
@@ -68,8 +71,32 @@ def parse_end_time(time_str: str | None) -> datetime:
 
     Returns the latest timestamp when the value is comma-separated (as sent by QGIS),
     the single parsed timestamp when only one is given, or now() if absent.
+    Timestamps without a time zone are taken as UTC.
+
+    Raises:
+        ValueError: if a timestamp is not a valid ISO 8601 time.
     """
     if time_str is None:
         return datetime.now(timezone.utc)
-    timestamps = [t.strip() for t in time_str.split(",")]
-    return max(datetime.fromisoformat(t.replace("Z", "+00:00")) for t in timestamps)
+    return max(_parse_timestamp(t.strip()) for t in time_str.split(","))
+
+
+def _parse_timestamp(timestamp: str) -> datetime:
+    parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def parse_time_window(time_str: str | None, duration: timedelta) -> tuple[datetime, datetime]:
+    """Return the (start, end) of the time window that ends at the TIME parameter.
+
+    Raises:
+        ValueError: if TIME is not a valid ISO 8601 time, or the window starts before the calendar does.
+    """
+    try:
+        end = parse_end_time(time_str)
+        return end - duration, end
+    except (ValueError, OverflowError) as exc:
+        msg = f"TIME must be an ISO 8601 time within reach of the service's time window: {exc}"
+        raise ValueError(msg) from exc

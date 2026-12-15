@@ -4,14 +4,12 @@ import hashlib
 import os
 from dataclasses import dataclass
 from datetime import timedelta
-from importlib.resources import files
 
 import morecantile
 import numpy as np
 import pyproj
 from async_lru import alru_cache
 from fastapi import Response
-from fastapi.templating import Jinja2Templates
 from rio_tiler.errors import TileOutsideBounds
 
 from sat_wms.config import config, get_supported_crs
@@ -20,8 +18,9 @@ from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
     MEDIA_TYPES,
     READ_POOL,
-    RENDER_SEM,
     RenderOptions,
+    RenderRefusedError,
+    allowed_assets,
     cache_control,
     composite_images,
     empty_image,
@@ -29,6 +28,7 @@ from sat_wms.rendering import (
     is_range_probe,
     range_probe_response,
     read_cog,
+    render_slot,
 )
 from sat_wms.tile_cache import TileCache
 from sat_wms.time_utils import (
@@ -37,9 +37,10 @@ from sat_wms.time_utils import (
     compute_snapshot_times,
     floor_dt,
     parse_duration,
-    parse_end_time,
+    parse_time_window,
 )
 from sat_wms.tms_registry import all_tms, build_registry, get_by_name
+from sat_wms.xml_templates import TEMPLATES
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -47,7 +48,6 @@ if TYPE_CHECKING:
 
 _BATCH_SIZE = 32
 
-_templates = Jinja2Templates(directory=str(files("sat_wms").joinpath("templates")))
 
 # Reproject from EPSG:3575 (storage CRS) to WGS84 for ows:WGS84BoundingBox.
 _TO_WGS84 = pyproj.Transformer.from_crs("EPSG:3575", "EPSG:4326", always_xy=True)
@@ -104,7 +104,7 @@ async def generate_wmts_capabilities(
     tms_entries = [_tms_entry(t, wmts_max_zoom) for t in all_tms()]
     tile_formats = ["image/webp"] if force_webp else ["image/png", "image/webp"]
 
-    return _templates.TemplateResponse(
+    return TEMPLATES.TemplateResponse(
         request,
         "wmts_capabilities.xml.j2",
         context={
@@ -164,8 +164,13 @@ async def generate_tile(
     fmt: str = "PNG",
     options: RenderOptions = DEFAULT_RENDER_OPTIONS,
     range_header: str | None = None,
+    client_gone=None,
 ) -> Response:
-    """Handle a WMTS GetTile request."""
+    """Handle a WMTS GetTile request.
+
+    `client_gone` is an async callable telling whether the client has closed the connection
+    (e.g. ``request.is_disconnected``): a tile nobody waits for any more is not rendered.
+    """
     tms, error = _validate_tile(tile, options.wmts_max_zoom)
     if error is not None:
         return error
@@ -175,8 +180,10 @@ async def generate_tile(
     media_type = MEDIA_TYPES[fmt]
     ext = fmt.lower()
 
-    end_dt = parse_end_time(time_str)
-    start_dt = end_dt - duration
+    try:
+        start_dt, end_dt = parse_time_window(time_str, duration)
+    except ValueError as exc:
+        return _ows_exception(str(exc), "InvalidParameterValue")
 
     tile_cache = TileCache(
         cache_dir=config.get("tile_cache_dir"),
@@ -200,8 +207,11 @@ async def generate_tile(
     if not assets:
         return _empty_response(fmt, media_type, headers, options.empty_no_content)
 
-    async with RENDER_SEM:
-        image = await _render_tile_image([a["filename"] for a in assets], tile, fmt)
+    try:
+        async with render_slot(client_gone):
+            image = await _render_tile_image([a["filename"] for a in assets], tile, fmt)
+    except RenderRefusedError as refused:
+        return refused.response
 
     if image is None:
         return _empty_response(fmt, media_type, headers, options.empty_no_content)
@@ -220,12 +230,18 @@ def _validate_tile(tile: TileCoord, max_zoom_cap: int):
         return None, _ows_exception(
             f"TileMatrix {tile.z} is out of range [{tms.minzoom}, {max_zoom}].", "TileOutOfRange",
         )
+    matrix = tms.matrix(tile.z)
+    if not (0 <= tile.y < matrix.matrixHeight and 0 <= tile.x < matrix.matrixWidth):
+        return None, _ows_exception(
+            f"TileRow {tile.y} / TileCol {tile.x} is outside the {matrix.matrixHeight} rows by "
+            f"{matrix.matrixWidth} columns of TileMatrix {tile.z}.", "TileOutOfRange",
+        )
     return tms, None
 
 
 def _ows_exception(msg: str, code: str) -> Response:
     """Return an OWS Common 1.1.0 ExceptionReport response (400)."""
-    content = _templates.get_template("ows_exception.xml.j2").render(msg=msg, code=code)
+    content = TEMPLATES.get_template("ows_exception.xml.j2").render(msg=msg, code=code)
     return Response(content=content, media_type="text/xml", status_code=400)
 
 
@@ -244,7 +260,7 @@ async def _resolve_assets(
         mda.get_map_assets(layer, bbox_list, start_dt, end_dt, src_srid=src_srid),
     )
     headers = {"Cache-Control": cache_control(latest, end_dt, interval_min, stepped=stepped)}
-    assets, files_key = _validate_assets_and_compute_key(assets)
+    assets, files_key = _validate_assets_and_compute_key(allowed_assets(assets))
     return headers, assets, files_key
 
 
