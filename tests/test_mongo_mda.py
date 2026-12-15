@@ -221,3 +221,53 @@ async def test_map_assets_turn_recorded_uris_into_readable_filenames(products, u
     mda = MongoMetadataRepository(products)
     (asset,) = await mda.get_map_assets("sar-ice-log", EVERYWHERE, *WINDOW)
     assert asset["filename"] == filename
+
+
+class _CountingTransformer:
+    """Stands in for a pyproj transformer and remembers how many points it was given."""
+
+    def __init__(self):
+        self.points = 0
+
+    def transform(self, xs, ys):
+        self.points += len(xs)
+        return xs, ys
+
+
+@pytest.mark.parametrize("half_size", [1e8, 1e11, 1e15])
+def test_reprojecting_a_box_costs_a_bounded_number_of_points_whatever_its_size(monkeypatch, half_size):
+    from sat_wms import mongo_mda
+
+    transformer = _CountingTransformer()
+    monkeypatch.setattr(mongo_mda, "_transformer", lambda src, dst: transformer)
+    mongo_mda._reproject_box([-half_size, -half_size, half_size, half_size], "EPSG:3857", "EPSG:3575")
+    assert 0 < transformer.points <= 1100
+
+
+def test_reprojecting_a_small_box_keeps_the_fine_densification(monkeypatch):
+    from sat_wms import mongo_mda
+
+    transformer = _CountingTransformer()
+    monkeypatch.setattr(mongo_mda, "_transformer", lambda src, dst: transformer)
+    mongo_mda._reproject_box([0, 0, 4_000_000, 4_000_000], "EPSG:3857", "EPSG:3575")
+    assert transformer.points == 161
+
+
+@pytest.mark.asyncio
+async def test_map_assets_are_found_by_a_view_much_wider_than_the_world(products):
+    await products.insert_one(make_document(bounds=(0.0, -2_000_000.0, 500_000.0, -1_500_000.0)))
+    mda = MongoMetadataRepository(products)
+    assets = await mda.get_map_assets("sar-ice-log", [-1e8, 1e6, 1e8, 3e7],
+                                      datetime(2026, 12, 1), datetime(2026, 12, 31), src_srid=3857)
+    assert [asset["filename"] for asset in assets] == ["/data/scene.tiff"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bbox", [
+    [float("nan"), 0.0, 1.0, 1.0],
+    [float("-inf"), float("-inf"), float("inf"), float("inf")],
+])
+async def test_map_assets_are_empty_for_a_box_that_is_not_finite(products, bbox):
+    await products.insert_one(make_document())
+    mda = MongoMetadataRepository(products)
+    assert await mda.get_map_assets("sar-ice-log", bbox, datetime(2026, 12, 1), datetime(2026, 12, 31)) == []

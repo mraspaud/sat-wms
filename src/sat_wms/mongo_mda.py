@@ -72,6 +72,8 @@ class MongoMetadataRepository:
 
     async def get_map_assets(self, layer_name, bbox_list, start_dt, end_dt, src_srid=3575):
         """Return assets (filename + bbox) of granules intersecting the bbox within the time window."""
+        if not all(map(math.isfinite, bbox_list)):
+            return []
         request_crs = f"EPSG:{src_srid}"
         query = {
             "productname": layer_name,
@@ -100,6 +102,10 @@ class MongoMetadataRepository:
         return assets
 
 
+# Upper bound on how finely the edges of a requested box are densified before reprojection.
+_MAX_SEGMENTS_PER_EDGE = 256
+
+
 def uri_to_filename(uri):
     """Turn a recorded URI into something the server can open.
 
@@ -121,12 +127,15 @@ def _reproject_box(bbox, src_crs, dst_crs):
     """Reproject a bounding box to a polygon in another CRS, or None if it has no sensible outline there.
 
     The edges are densified first, so that edges that get curved by the reprojection
-    (e.g. parallels in a polar projection) are followed faithfully.
+    (e.g. parallels in a polar projection) are followed faithfully. The densification gets
+    coarser for very large boxes, so that the cost stays bounded whatever a client asks for.
     """
     outline = box(*bbox)
     if src_crs == dst_crs:
         return outline
-    segment_length = 1.0 if CRS.from_user_input(src_crs).is_geographic else 1e5
+    minx, miny, maxx, maxy = bbox
+    finest = 1.0 if CRS.from_user_input(src_crs).is_geographic else 1e5
+    segment_length = max(finest, max(maxx - minx, maxy - miny) / _MAX_SEGMENTS_PER_EDGE)
     outline = shapely.segmentize(outline, segment_length)
     transformer = _transformer(src_crs, dst_crs)
     coords = shapely.get_coordinates(outline)
