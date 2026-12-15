@@ -18,8 +18,8 @@ from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
     MEDIA_TYPES,
     READ_POOL,
-    RENDER_SEM,
     RenderOptions,
+    RenderRefusedError,
     allowed_assets,
     cache_control,
     composite_images,
@@ -28,6 +28,7 @@ from sat_wms.rendering import (
     is_range_probe,
     range_probe_response,
     read_cog,
+    render_slot,
 )
 from sat_wms.tile_cache import TileCache
 from sat_wms.time_utils import (
@@ -163,8 +164,13 @@ async def generate_tile(
     fmt: str = "PNG",
     options: RenderOptions = DEFAULT_RENDER_OPTIONS,
     range_header: str | None = None,
+    client_gone=None,
 ) -> Response:
-    """Handle a WMTS GetTile request."""
+    """Handle a WMTS GetTile request.
+
+    `client_gone` is an async callable telling whether the client has closed the connection
+    (e.g. ``request.is_disconnected``): a tile nobody waits for any more is not rendered.
+    """
     tms, error = _validate_tile(tile, options.wmts_max_zoom)
     if error is not None:
         return error
@@ -201,8 +207,11 @@ async def generate_tile(
     if not assets:
         return _empty_response(fmt, media_type, headers, options.empty_no_content)
 
-    async with RENDER_SEM:
-        image = await _render_tile_image([a["filename"] for a in assets], tile, fmt)
+    try:
+        async with render_slot(client_gone):
+            image = await _render_tile_image([a["filename"] for a in assets], tile, fmt)
+    except RenderRefusedError as refused:
+        return refused.response
 
     if image is None:
         return _empty_response(fmt, media_type, headers, options.empty_no_content)

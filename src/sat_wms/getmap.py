@@ -18,16 +18,18 @@ from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
     MEDIA_TYPES,
     READ_POOL,
-    RENDER_SEM,
     RenderOptions,
+    RenderRefusedError,
     allowed_assets,
     cache_control,
     empty_image,
     encode_image,
+    ensure_wanted,
     format_from_params,
     is_range_probe,
     range_probe_response,
     read_cog,
+    render_slot,
 )
 from sat_wms.time_utils import parse_time_window
 
@@ -66,9 +68,13 @@ class WmsParams:
 
 async def generate_map(
     mda, params: dict, duration: timedelta, *,
-    options: RenderOptions = DEFAULT_RENDER_OPTIONS, range_header: str | None = None,
+    options: RenderOptions = DEFAULT_RENDER_OPTIONS, range_header: str | None = None, client_gone=None,
 ) -> Response:
-    """Handle a WMS GetMap request."""
+    """Handle a WMS GetMap request.
+
+    `client_gone` is an async callable telling whether the client has closed the connection
+    (e.g. ``request.is_disconnected``): rendering is skipped or abandoned once it has.
+    """
     wms = _parse_params(params)
     if options.force_webp:
         wms = dataclasses.replace(wms, fmt="WEBP")
@@ -93,14 +99,17 @@ async def generate_map(
     if not assets and options.empty_no_content:
         return Response(status_code=204, headers=headers)
 
-    async with RENDER_SEM:
-        result = await _read_and_composite(assets, wms) if assets else None
-        if result is None:
-            # Off the event loop and within the render limit: a large empty image is not cheap either.
-            image = await asyncio.get_running_loop().run_in_executor(
-                None, empty_image, wms.width, wms.height, wms.fmt)
-        else:
-            image = await encode_image(result, wms.fmt)
+    try:
+        async with render_slot(client_gone):
+            result = await _read_and_composite(assets, wms, client_gone) if assets else None
+            if result is None:
+                # Off the event loop and within the render limit: a large empty image is not cheap either.
+                image = await asyncio.get_running_loop().run_in_executor(
+                    None, empty_image, wms.width, wms.height, wms.fmt)
+            else:
+                image = await encode_image(result, wms.fmt)
+    except RenderRefusedError as refused:
+        return refused.response
 
     return Response(content=image, media_type=media_type, headers=headers)
 
@@ -163,7 +172,7 @@ def _is_geographic(crs: str) -> bool:
     return pyproj.CRS.from_authority(authority, code).is_geographic
 
 
-async def _read_and_composite(assets, wms):
+async def _read_and_composite(assets, wms, client_gone=None):
     """Read each asset at its canvas sub-region size and composite in priority order.
 
     The assets are read a batch at a time, each batch within a pixel budget, and reading
@@ -174,7 +183,9 @@ async def _read_and_composite(assets, wms):
     gaps = None
     dst_crs_obj = CRS.from_authority(*wms.crs.split(":"))
 
-    for batch in _read_batches(assets, wms):
+    for number, batch in enumerate(_read_batches(assets, wms)):
+        if number:
+            await ensure_wanted(client_gone)
         images = await asyncio.gather(*(_read(filename, sub_bbox, wms.crs, col_max - col_min, row_max - row_min)
                                         for filename, sub_bbox, col_min, row_min, col_max, row_max in batch))
         for img, (_, _, col_min, row_min, col_max, row_max) in zip(images, batch, strict=True):

@@ -30,6 +30,9 @@ config = Config("sat_wms", defaults=[{
     # Directories the catalogue entries must lie under to be opened, e.g. ["/data/imagery"].
     # Empty: whatever the catalogue names is opened, remote URLs included.
     "data_roots": [],
+    # How many requests may wait for a render slot (there are as many slots as CPU cores). Further
+    # requests get a 503 with Retry-After instead of joining the queue. 0: the queue is unbounded.
+    "max_waiting_renders": 0,
     "cors_allow_origins": ["*"],
 }])
 

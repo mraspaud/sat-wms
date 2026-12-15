@@ -41,14 +41,40 @@ app = FastAPI(title=config.get("wms_title"), lifespan=lifespan, docs_url=None, r
 app.add_middleware(CORSMiddleware, allow_origins=get_cors_allow_origins(), allow_methods=["GET"])
 
 
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    """Log each request with timestamp and duration."""
-    t0 = time.perf_counter()
-    response = await call_next(request)
-    ms = (time.perf_counter() - t0) * 1000
-    logger.info("%s %s %d %.0fms", request.method, request.url, response.status_code, ms)
-    return response
+class AccessLogMiddleware:
+    """Log each request with its status and duration.
+
+    A plain ASGI middleware on purpose: Starlette's ``BaseHTTPMiddleware`` (what
+    ``@app.middleware("http")`` builds) hides a closed connection from the handlers, which then
+    cannot tell that a client has left and render images nobody waits for.
+    """
+
+    def __init__(self, app):
+        """Wrap the ASGI application."""
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        """Pass the request on untouched, noting the status of the response."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        t0 = time.perf_counter()
+        status = 500
+
+        async def send_and_note_status(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_and_note_status)
+        finally:
+            ms = (time.perf_counter() - t0) * 1000
+            logger.info("%s %s %d %.0fms", scope["method"], Request(scope).url, status, ms)
+
+
+app.add_middleware(AccessLogMiddleware)
 
 
 @app.get("/{duration_str}/wmts/")
@@ -78,8 +104,7 @@ async def wmts_endpoint(duration_str: str, request: Request):
     if request_type and request_type.upper() != "GETTILE":
         raise HTTPException(status_code=400, detail="Only GetTile is supported at this KVP endpoint.")
 
-    return await _handle_wmts_get_tile(mda, params, prefix, duration,
-                                       range_header=request.headers.get("range"))
+    return await _handle_wmts_get_tile(mda, params, prefix, duration, request)
 
 
 @app.get("/{duration_str}/wmts/{layer}/{tms_id}/{z}/{y}/{x}")
@@ -93,8 +118,7 @@ async def wmts_tile_endpoint(
     prefix = config.get("layer_name_prefix") or ""
     tile = TileCoord(tms_id, z, y, x)
     return await _dispatch_get_tile(
-        mda, _strip_layer_prefix(layer, prefix), tile, params, duration,
-        request.headers.get("range"),
+        mda, _strip_layer_prefix(layer, prefix), tile, params, duration, request,
     )
 
 
@@ -136,7 +160,8 @@ async def wms_endpoint(duration_str: str, request: Request):
             try:
                 return await generate_map(mda, params, duration,
                                           options=options,
-                                          range_header=request.headers.get("range"))
+                                          range_header=request.headers.get("range"),
+                                          client_gone=request.is_disconnected)
             except CRSError as exc:
                 return _wms_exception(str(exc), code="InvalidCRS")
             except WmsRequestError as exc:
@@ -149,7 +174,7 @@ async def wms_endpoint(duration_str: str, request: Request):
 
 
 async def _handle_wmts_get_tile(
-    mda, params: dict, prefix: str, duration: timedelta, range_header: str | None = None,
+    mda, params: dict, prefix: str, duration: timedelta, request: Request,
 ) -> Response:
     """Parse WMTS KVP GetTile parameters and dispatch to generate_tile."""
     layer = _strip_layer_prefix(params.get("LAYER") or "", prefix)
@@ -164,11 +189,11 @@ async def _handle_wmts_get_tile(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="TILEMATRIX, TILEROW, TILECOL must be integers.") from exc
 
-    return await _dispatch_get_tile(mda, layer, tile, params, duration, range_header)
+    return await _dispatch_get_tile(mda, layer, tile, params, duration, request)
 
 
 async def _dispatch_get_tile(
-    mda, layer: str, tile: TileCoord, params: dict, duration: timedelta, range_header: str | None,
+    mda, layer: str, tile: TileCoord, params: dict, duration: timedelta, request: Request,
 ) -> Response:
     """Call generate_tile with request-derived format and the config-sourced render options."""
     return await generate_tile(
@@ -176,7 +201,8 @@ async def _dispatch_get_tile(
         time_str=params.get("TIME"),
         fmt=format_from_params(params),
         options=RenderOptions.from_config(),
-        range_header=range_header,
+        range_header=request.headers.get("range"),
+        client_gone=request.is_disconnected,
     )
 
 

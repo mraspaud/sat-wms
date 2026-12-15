@@ -1,5 +1,6 @@
 """Shared tile-rendering infrastructure (thread pool, semaphore, image helpers)."""
 import asyncio
+import contextlib
 import functools
 import logging
 import os
@@ -36,6 +37,65 @@ READ_POOL = ThreadPoolExecutor(max_workers=os.cpu_count() * 4)
 
 # Limit concurrent renders to prevent READ_POOL starvation under high load.
 RENDER_SEM = asyncio.Semaphore(os.cpu_count())
+
+# Requests currently waiting for a render slot.
+_waiting = 0
+
+
+class RenderRefusedError(Exception):
+    """A request is not going to be rendered; `response` is what to answer instead."""
+
+    status_code = 500
+    headers: dict = {}
+
+    @property
+    def response(self) -> Response:
+        """The response that tells the client (or the access log) why nothing was rendered."""
+        return Response(status_code=self.status_code, headers=dict(self.headers))
+
+
+class ClientGoneError(RenderRefusedError):
+    """The client closed the connection: nobody is waiting for the image any more."""
+
+    status_code = 499  # "client closed request", as nginx logs it
+
+
+class ServerBusyError(RenderRefusedError):
+    """Too many requests are already waiting for a render slot."""
+
+    status_code = 503
+    headers = {"Retry-After": "1", "Cache-Control": "no-store"}
+
+
+async def ensure_wanted(client_gone) -> None:
+    """Raise ClientGoneError if `client_gone` (an async callable, or None for "cannot tell") says the client left."""
+    if client_gone is not None and await client_gone():
+        raise ClientGoneError
+
+
+@contextlib.asynccontextmanager
+async def render_slot(client_gone=None):
+    """Wait for one of the render slots, and hold it for the duration of the block.
+
+    Map clients cancel the requests they no longer need when the view moves, and close the
+    connection. A request whose client has left by the time a slot is free is dropped
+    (ClientGoneError) instead of rendered. When `max_waiting_renders` requests are already
+    waiting, the request is turned away at once (ServerBusyError) rather than queued.
+    """
+    global _waiting  # noqa: PLW0603
+    limit = int(config.get("max_waiting_renders") or 0)
+    if limit and RENDER_SEM.locked() and _waiting >= limit:
+        raise ServerBusyError
+    _waiting += 1
+    try:
+        await RENDER_SEM.acquire()
+    finally:
+        _waiting -= 1
+    try:
+        await ensure_wanted(client_gone)
+        yield
+    finally:
+        RENDER_SEM.release()
 
 TILE_FORMATS: dict[str, str] = {"image/png": "PNG", "image/webp": "WEBP"}
 MEDIA_TYPES: dict[str, str] = {"PNG": "image/png", "WEBP": "image/webp"}
