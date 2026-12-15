@@ -2,11 +2,9 @@
 import contextlib
 import logging
 import time
-from importlib.resources import files
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.templating import Jinja2Templates
 
 from sat_wms.capabilities import generate_capabilities
 from sat_wms.config import config, get_cors_allow_origins, get_supported_crs
@@ -15,9 +13,9 @@ from sat_wms.rendering import RenderOptions, format_from_params
 from sat_wms.time_utils import parse_duration
 from sat_wms.tms_registry import build_registry
 from sat_wms.wmts import TileCoord, generate_tile, generate_wmts_capabilities
+from sat_wms.xml_templates import TEMPLATES
 
 logger = logging.getLogger("sat_wms.access")
-_templates = Jinja2Templates(directory=str(files("sat_wms").joinpath("templates")))
 
 
 @contextlib.asynccontextmanager
@@ -191,5 +189,5 @@ def _strip_layer_prefix(layer: str, prefix: str) -> str:
 
 def _wms_exception(msg: str, code: str | None = None) -> Response:
     """Return a WMS 1.3.0 ServiceException response."""
-    content = _templates.get_template("service_exception.xml.j2").render(msg=msg, code=code)
+    content = TEMPLATES.get_template("service_exception.xml.j2").render(msg=msg, code=code)
     return Response(content=content, media_type="text/xml", status_code=400)

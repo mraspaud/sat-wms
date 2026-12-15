@@ -4,14 +4,12 @@ import hashlib
 import os
 from dataclasses import dataclass
 from datetime import timedelta
-from importlib.resources import files
 
 import morecantile
 import numpy as np
 import pyproj
 from async_lru import alru_cache
 from fastapi import Response
-from fastapi.templating import Jinja2Templates
 from rio_tiler.errors import TileOutsideBounds
 
 from sat_wms.config import config, get_supported_crs
@@ -40,6 +38,7 @@ from sat_wms.time_utils import (
     parse_end_time,
 )
 from sat_wms.tms_registry import all_tms, build_registry, get_by_name
+from sat_wms.xml_templates import TEMPLATES
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
 
 _BATCH_SIZE = 32
 
-_templates = Jinja2Templates(directory=str(files("sat_wms").joinpath("templates")))
 
 # Reproject from EPSG:3575 (storage CRS) to WGS84 for ows:WGS84BoundingBox.
 _TO_WGS84 = pyproj.Transformer.from_crs("EPSG:3575", "EPSG:4326", always_xy=True)
@@ -104,7 +102,7 @@ async def generate_wmts_capabilities(
     tms_entries = [_tms_entry(t, wmts_max_zoom) for t in all_tms()]
     tile_formats = ["image/webp"] if force_webp else ["image/png", "image/webp"]
 
-    return _templates.TemplateResponse(
+    return TEMPLATES.TemplateResponse(
         request,
         "wmts_capabilities.xml.j2",
         context={
@@ -225,7 +223,7 @@ def _validate_tile(tile: TileCoord, max_zoom_cap: int):
 
 def _ows_exception(msg: str, code: str) -> Response:
     """Return an OWS Common 1.1.0 ExceptionReport response (400)."""
-    content = _templates.get_template("ows_exception.xml.j2").render(msg=msg, code=code)
+    content = TEMPLATES.get_template("ows_exception.xml.j2").render(msg=msg, code=code)
     return Response(content=content, media_type="text/xml", status_code=400)
 
 
