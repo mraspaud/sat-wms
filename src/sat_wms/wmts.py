@@ -35,7 +35,7 @@ from sat_wms.time_utils import (
     compute_snapshot_times,
     floor_dt,
     parse_duration,
-    parse_end_time,
+    parse_time_window,
 )
 from sat_wms.tms_registry import all_tms, build_registry, get_by_name
 from sat_wms.xml_templates import TEMPLATES
@@ -173,8 +173,10 @@ async def generate_tile(
     media_type = MEDIA_TYPES[fmt]
     ext = fmt.lower()
 
-    end_dt = parse_end_time(time_str)
-    start_dt = end_dt - duration
+    try:
+        start_dt, end_dt = parse_time_window(time_str, duration)
+    except ValueError as exc:
+        return _ows_exception(str(exc), "InvalidParameterValue")
 
     tile_cache = TileCache(
         cache_dir=config.get("tile_cache_dir"),

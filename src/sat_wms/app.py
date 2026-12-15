@@ -2,6 +2,7 @@
 import contextlib
 import logging
 import time
+from datetime import timedelta
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,6 +54,7 @@ async def log_requests(request: Request, call_next):
 @app.get("/{duration_str}/wmts")
 async def wmts_endpoint(duration_str: str, request: Request):
     """Dispatch WMTS requests."""
+    duration = _duration(duration_str)
     mda = request.app.state.mda
     params = _uppercase_params(request)
     prefix = config.get("layer_name_prefix") or ""
@@ -75,7 +77,7 @@ async def wmts_endpoint(duration_str: str, request: Request):
     if request_type and request_type.upper() != "GETTILE":
         raise HTTPException(status_code=400, detail="Only GetTile is supported at this KVP endpoint.")
 
-    return await _handle_wmts_get_tile(mda, params, prefix, duration_str,
+    return await _handle_wmts_get_tile(mda, params, prefix, duration,
                                        range_header=request.headers.get("range"))
 
 
@@ -84,12 +86,13 @@ async def wmts_tile_endpoint(
     duration_str: str, layer: str, tms_id: str, z: int, y: int, x: int, request: Request,
 ):
     """Dispatch WMTS GetTile requests."""
+    duration = _duration(duration_str)
     mda = request.app.state.mda
     params = _uppercase_params(request)
     prefix = config.get("layer_name_prefix") or ""
     tile = TileCoord(tms_id, z, y, x)
     return await _dispatch_get_tile(
-        mda, _strip_layer_prefix(layer, prefix), tile, params, duration_str,
+        mda, _strip_layer_prefix(layer, prefix), tile, params, duration,
         request.headers.get("range"),
     )
 
@@ -98,6 +101,7 @@ async def wmts_tile_endpoint(
 @app.get("/{duration_str}")
 async def wms_endpoint(duration_str: str, request: Request):
     """Dispatch WMS requests."""
+    duration = _duration(duration_str)
     params = _uppercase_params(request)
 
     version = params.get("VERSION")
@@ -129,7 +133,7 @@ async def wms_endpoint(duration_str: str, request: Request):
                 params = dict(params)
                 params["LAYERS"] = _strip_layer_prefix(params["LAYERS"], prefix)
             try:
-                return await generate_map(mda, params, parse_duration(duration_str),
+                return await generate_map(mda, params, duration,
                                           options=options,
                                           range_header=request.headers.get("range"))
             except CRSError as exc:
@@ -144,7 +148,7 @@ async def wms_endpoint(duration_str: str, request: Request):
 
 
 async def _handle_wmts_get_tile(
-    mda, params: dict, prefix: str, duration_str: str, range_header: str | None = None,
+    mda, params: dict, prefix: str, duration: timedelta, range_header: str | None = None,
 ) -> Response:
     """Parse WMTS KVP GetTile parameters and dispatch to generate_tile."""
     layer = _strip_layer_prefix(params.get("LAYER") or "", prefix)
@@ -159,20 +163,28 @@ async def _handle_wmts_get_tile(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="TILEMATRIX, TILEROW, TILECOL must be integers.") from exc
 
-    return await _dispatch_get_tile(mda, layer, tile, params, duration_str, range_header)
+    return await _dispatch_get_tile(mda, layer, tile, params, duration, range_header)
 
 
 async def _dispatch_get_tile(
-    mda, layer: str, tile: TileCoord, params: dict, duration_str: str, range_header: str | None,
+    mda, layer: str, tile: TileCoord, params: dict, duration: timedelta, range_header: str | None,
 ) -> Response:
     """Call generate_tile with request-derived format and the config-sourced render options."""
     return await generate_tile(
-        mda, layer, tile, parse_duration(duration_str),
+        mda, layer, tile, duration,
         time_str=params.get("TIME"),
         fmt=format_from_params(params),
         options=RenderOptions.from_config(),
         range_header=range_header,
     )
+
+
+def _duration(duration_str: str) -> timedelta:
+    """Turn the duration prefix of the URL into a time window length, or answer 404 if it cannot be served."""
+    try:
+        return parse_duration(duration_str)
+    except OverflowError as exc:
+        raise HTTPException(status_code=404, detail="Unknown time window.") from exc
 
 
 def _uppercase_params(request: Request) -> dict[str, str]:

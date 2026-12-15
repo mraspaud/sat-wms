@@ -2,8 +2,9 @@
 import asyncio
 import dataclasses
 import functools
+import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import numpy as np
 import pyproj
@@ -27,7 +28,7 @@ from sat_wms.rendering import (
     range_probe_response,
     read_cog,
 )
-from sat_wms.time_utils import parse_end_time
+from sat_wms.time_utils import parse_time_window
 
 
 class WmsRequestError(ValueError):
@@ -44,7 +45,6 @@ class WmsParams:
     srid: int
     width: int
     height: int
-    time: datetime
     fmt: str = "PNG"
 
 
@@ -56,8 +56,10 @@ async def generate_map(
     wms = _parse_params(params)
     if options.force_webp:
         wms = dataclasses.replace(wms, fmt="WEBP")
-    end_dt = wms.time
-    start_dt = end_dt - duration
+    try:
+        start_dt, end_dt = parse_time_window(params.get("TIME"), duration)
+    except ValueError as exc:
+        raise WmsRequestError(str(exc)) from exc
 
     latest, assets = await asyncio.gather(
         mda.get_latest_time(wms.layer_name),
@@ -99,9 +101,9 @@ def _parse_params(params: dict) -> WmsParams:
         layer_name = params["LAYERS"]
         crs = params["CRS"]
         srid = int(crs.split(":")[1])
-        bbox = tuple(float(v) for v in params["BBOX"].split(","))
     except (KeyError, ValueError, IndexError) as exc:
         raise WmsRequestError(f"Missing or malformed required parameter: {exc}") from exc
+    bbox = _parse_bbox(params)
 
     # WMS 1.3.0 uses CRS-defined axis order. Geographic CRS like EPSG:4326 are
     # lat/lon (latitude first), so BBOX arrives as (minlat, minlon, maxlat, maxlon).
@@ -121,12 +123,20 @@ def _parse_params(params: dict) -> WmsParams:
     if width > max_pixels or height > max_pixels:
         raise WmsRequestError(f"WIDTH and HEIGHT must not exceed {max_pixels} pixels.")
 
-    time_str = params.get("TIME")
-    time = parse_end_time(time_str)
-
     fmt = format_from_params(params)
     return WmsParams(layer_name=layer_name, bbox=bbox, crs=crs, srid=srid,
-                     width=width, height=height, time=time, fmt=fmt)
+                     width=width, height=height, fmt=fmt)
+
+
+def _parse_bbox(params: dict) -> tuple:
+    """Parse BBOX into four finite numbers. Any extent is accepted, however wide."""
+    try:
+        bbox = tuple(float(v) for v in params["BBOX"].split(","))
+    except (KeyError, ValueError) as exc:
+        raise WmsRequestError(f"BBOX is missing or malformed: {exc}") from exc
+    if len(bbox) != 4 or not all(map(math.isfinite, bbox)):  # noqa: PLR2004
+        raise WmsRequestError("BBOX must be four finite numbers: minx,miny,maxx,maxy.")
+    return bbox
 
 
 @functools.lru_cache(maxsize=16)
