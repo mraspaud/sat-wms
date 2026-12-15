@@ -4,6 +4,9 @@ from psycopg.rows import dict_row
 from sat_wms.config import config
 from sat_wms.postgis_utils import parse_postgis_box
 
+# Upper bound on how finely the edges of a requested box are densified before reprojection.
+_MAX_SEGMENTS_PER_EDGE = 256
+
 
 class PooledMetadataRepository:
     """PostGIS-backed repository that borrows connections from a shared pool."""
@@ -46,9 +49,11 @@ class PooledMetadataRepository:
         # Segmentize the bbox before reprojecting to EPSG:3575 so that curved edges
         # (e.g. latitude lines in polar projections) are faithfully represented.
         # Units match the source CRS: degrees for geographic (4326), metres for projected.
-        seg_length = "1.0" if src_srid == 4326 else "1e5"
+        # The step grows with the box, so that the database's work stays bounded however wide the view is.
+        finest = 1.0 if src_srid == 4326 else 1e5
+        segment_length = max(finest, max(maxx - minx, maxy - miny) / _MAX_SEGMENTS_PER_EDGE)
         envelope_sql = (
-            f"ST_Segmentize(ST_MakeEnvelope(%(minx)s, %(miny)s, %(maxx)s, %(maxy)s, %(srid)s), {seg_length})"
+            "ST_Segmentize(ST_MakeEnvelope(%(minx)s, %(miny)s, %(maxx)s, %(maxy)s, %(srid)s), %(segment_length)s)"
         )
         async with self._pool.connection() as conn:
             conn.row_factory = dict_row
@@ -72,7 +77,7 @@ class PooledMetadataRepository:
                     "start_dt": start_dt,
                     "end_dt": end_dt,
                     "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy,
-                    "srid": src_srid, "src_srid": src_srid,
+                    "srid": src_srid, "src_srid": src_srid, "segment_length": segment_length,
                 })
                 rows = await cur.fetchall()
                 return [

@@ -70,3 +70,26 @@ async def test_get_map_assets_returns_dicts_with_expected_keys():
     assert all(isinstance(v, float) for v in a["bbox"])
     assert isinstance(a["bbox_srid"], int)
     assert a["bbox_srid"] == 32661
+
+
+async def _segment_length_for(bbox, src_srid):
+    pool, cur = _make_pool([])
+    repo = PooledMetadataRepository(pool)
+    await repo.get_map_assets("layer", bbox, None, None, src_srid=src_srid)
+    sql, params = cur.execute.call_args.args
+    assert "ST_Segmentize" in sql
+    assert "%(segment_length)s" in sql
+    return params["segment_length"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("bbox", "src_srid", "expected"), [
+    ([0, 0, 4_000_000, 4_000_000], 3857, 1e5),
+    ([-20_037_508, -20_037_508, 20_037_508, 20_037_508], 3857, 40_075_016 / 256),
+    ([-180, -90, 180, 90], 4326, 360 / 256),
+    ([10, 60, 20, 70], 4326, 1.0),
+    ([-1e15, -1e15, 1e15, 1e15], 3575, 2e15 / 256),
+])
+async def test_the_requested_box_is_densified_with_a_bounded_number_of_segments(bbox, src_srid, expected):
+    """The database must not be asked to densify a huge box at a fine step."""
+    assert await _segment_length_for(bbox, src_srid) == pytest.approx(expected)
