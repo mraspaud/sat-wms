@@ -221,6 +221,12 @@ def _validate_tile(tile: TileCoord, max_zoom_cap: int):
         return None, _ows_exception(
             f"TileMatrix {tile.z} is out of range [{tms.minzoom}, {max_zoom}].", "TileOutOfRange",
         )
+    matrix = tms.matrix(tile.z)
+    if not (0 <= tile.y < matrix.matrixHeight and 0 <= tile.x < matrix.matrixWidth):
+        return None, _ows_exception(
+            f"TileRow {tile.y} / TileCol {tile.x} is outside the {matrix.matrixHeight} rows by "
+            f"{matrix.matrixWidth} columns of TileMatrix {tile.z}.", "TileOutOfRange",
+        )
     return tms, None
 
 

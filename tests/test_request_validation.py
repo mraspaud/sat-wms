@@ -112,3 +112,24 @@ def test_the_interactive_api_documentation_is_not_served(client, url):
     assert "swagger" not in res.text.lower()
     assert "redoc" not in res.text.lower()
     assert "openapi" not in res.text.lower()
+
+
+@pytest.mark.parametrize(("row", "col"), [(0, 2), (2, 0), (-1, 0), (0, -1), (999999999, 999999999)])
+def test_a_tile_outside_the_tile_matrix_is_out_of_range(client, row, col):
+    """Zoom level 1 of WebMercatorQuad is a 2x2 matrix."""
+    class NeverAskedMDA:
+        def __getattr__(self, name):
+            raise AssertionError("the catalogue must not be queried for a tile that does not exist")
+
+    client.app.state.mda = NeverAskedMDA()
+    for res in (client.get(f"/48h/wmts/overview/WebMercatorQuad/1/{row}/{col}"),
+                client.get("/48h/wmts", params={"REQUEST": "GetTile", "LAYER": "overview",
+                                                "TILEMATRIXSET": "WebMercatorQuad", "TILEMATRIX": "1",
+                                                "TILEROW": str(row), "TILECOL": str(col)})):
+        assert res.status_code == 400
+        assert "TileOutOfRange" in res.text
+
+
+@pytest.mark.parametrize(("row", "col"), [(0, 0), (1, 1), (0, 1), (1, 0)])
+def test_every_tile_inside_the_tile_matrix_is_served(client, row, col):
+    assert client.get(f"/48h/wmts/overview/WebMercatorQuad/1/{row}/{col}").status_code == 200
