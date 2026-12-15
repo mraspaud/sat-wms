@@ -20,6 +20,7 @@ from sat_wms.rendering import (
     READ_POOL,
     RENDER_SEM,
     RenderOptions,
+    allowed_assets,
     cache_control,
     composite_images,
     empty_image,
@@ -244,7 +245,7 @@ async def _resolve_assets(
         mda.get_map_assets(layer, bbox_list, start_dt, end_dt, src_srid=src_srid),
     )
     headers = {"Cache-Control": cache_control(latest, end_dt, interval_min, stepped=stepped)}
-    assets, files_key = _validate_assets_and_compute_key(assets)
+    assets, files_key = _validate_assets_and_compute_key(allowed_assets(assets))
     return headers, assets, files_key
 
 

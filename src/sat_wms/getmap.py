@@ -20,6 +20,7 @@ from sat_wms.rendering import (
     READ_POOL,
     RENDER_SEM,
     RenderOptions,
+    allowed_assets,
     cache_control,
     empty_image,
     encode_image,
@@ -70,6 +71,7 @@ async def generate_map(
         mda.get_latest_time(wms.layer_name),
         mda.get_map_assets(wms.layer_name, list(wms.bbox), start_dt, end_dt, src_srid=wms.srid),
     )
+    assets = allowed_assets(assets)
 
     headers = {"Cache-Control": cache_control(latest, end_dt, options.interval_min,
                                               stepped=config.get("timestep_mode") == "stepped")}

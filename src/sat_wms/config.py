@@ -27,6 +27,9 @@ config = Config("sat_wms", defaults=[{
     # Time windows (the duration prefix of the URLs) that may be requested, e.g. ["48h", "30d"].
     # Empty: any duration is served, and clients decide how much of the archive a request spans.
     "allowed_durations": [],
+    # Directories the catalogue entries must lie under to be opened, e.g. ["/data/imagery"].
+    # Empty: whatever the catalogue names is opened, remote URLs included.
+    "data_roots": [],
     "cors_allow_origins": ["*"],
 }])
 
@@ -44,6 +47,11 @@ def get_supported_crs() -> list[str]:
 def get_allowed_durations() -> list[str]:
     """Return the durations that may be requested (empty: any), accepting lists and comma-separated strings."""
     return _as_list(config.get("allowed_durations"))
+
+
+def get_data_roots() -> list[str]:
+    """Return the directories files may be read from (empty: anywhere), accepting lists and comma-separated strings."""
+    return _as_list(config.get("data_roots"))
 
 
 def _as_list(value) -> list[str]:
