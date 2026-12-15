@@ -31,6 +31,16 @@ from sat_wms.rendering import (
 )
 from sat_wms.time_utils import parse_time_window
 
+# Pixels read from granules at once while compositing a map: about 8 bytes each for RGBA with
+# its mask, so some 250 MB per request being rendered. Images of any size are still served: the
+# scenes of a large one are simply read a few at a time (or one by one) instead of all together.
+_READ_BUDGET_PIXELS = 32 * 1024 * 1024
+
+# Reads up to this size are kept in the in-process cache (see ``tile_cache_entries``), which is
+# what makes panning with tile-sized requests fast. Larger ones would pin up to hundreds of MB
+# each for minutes, so they are read afresh.
+_CACHEABLE_PIXELS = 1024 * 1024
+
 
 class WmsRequestError(ValueError):
     """Raised for invalid or out-of-range WMS GetMap parameters."""
@@ -80,20 +90,17 @@ async def generate_map(
     if is_range_probe(range_header):
         return range_probe_response(bool(assets), media_type, headers)
 
-    if not assets:
-        if options.empty_no_content:
-            return Response(status_code=204, headers=headers)
-        return Response(content=empty_image(wms.width, wms.height, wms.fmt), media_type=media_type,
-                        headers=headers)
+    if not assets and options.empty_no_content:
+        return Response(status_code=204, headers=headers)
 
     async with RENDER_SEM:
-        result = await _read_and_composite(assets, wms)
-
+        result = await _read_and_composite(assets, wms) if assets else None
         if result is None:
-            return Response(content=empty_image(wms.width, wms.height, wms.fmt), media_type=media_type,
-                            headers=headers)
-
-        image = await encode_image(result, wms.fmt)
+            # Off the event loop and within the render limit: a large empty image is not cheap either.
+            image = await asyncio.get_running_loop().run_in_executor(
+                None, empty_image, wms.width, wms.height, wms.fmt)
+        else:
+            image = await encode_image(result, wms.fmt)
 
     return Response(content=image, media_type=media_type, headers=headers)
 
@@ -157,40 +164,64 @@ def _is_geographic(crs: str) -> bool:
 
 
 async def _read_and_composite(assets, wms):
-    """Read each asset at its canvas sub-region size in parallel, composite in priority order."""
+    """Read each asset at its canvas sub-region size and composite in priority order.
+
+    The assets are read a batch at a time, each batch within a pixel budget, and reading
+    stops as soon as the canvas has no gaps left: memory use depends on the budget and the
+    size of the image, not on how many scenes overlap the request.
+    """
     canvas = None
     gaps = None
     dst_crs_obj = CRS.from_authority(*wms.crs.split(":"))
 
-    regions = []
-    reads = []
-    for asset in assets:
-        region = _granule_pixel_region(asset["bbox"], asset["bbox_srid"], wms.bbox, wms.srid, wms.width, wms.height)
-        if region is None:
-            continue
-        sub_bbox, col_min, row_min, col_max, row_max = region
-        regions.append((col_min, row_min, col_max, row_max))
-        sub_w, sub_h = col_max - col_min, row_max - row_min
-        reads.append(_read_one(asset["filename"], sub_bbox, wms.crs, sub_w, sub_h))
-
-    if not reads:
-        return None
-
-    images = await asyncio.gather(*reads)
-    for img, (col_min, row_min, col_max, row_max) in zip(images, regions, strict=False):
-        if img is None:
-            continue
-        if canvas is None:
-            canvas = np.zeros((img.array.shape[0], wms.height, wms.width), dtype=img.array.dtype)
-            gaps = np.ones((wms.height, wms.width), dtype=bool)
-        _merge_sub(canvas, gaps, img, col_min, row_min, col_max, row_max)
-        if not np.any(gaps):
+    for batch in _read_batches(assets, wms):
+        images = await asyncio.gather(*(_read(filename, sub_bbox, wms.crs, col_max - col_min, row_max - row_min)
+                                        for filename, sub_bbox, col_min, row_min, col_max, row_max in batch))
+        for img, (_, _, col_min, row_min, col_max, row_max) in zip(images, batch, strict=True):
+            if img is None:
+                continue
+            if canvas is None:
+                canvas = np.zeros((img.array.shape[0], wms.height, wms.width), dtype=img.array.dtype)
+                gaps = np.ones((wms.height, wms.width), dtype=bool)
+            _merge_sub(canvas, gaps, img, col_min, row_min, col_max, row_max)
+        del images
+        if gaps is not None and not np.any(gaps):
             break
 
     if canvas is None:
         return None
     full_mask = np.broadcast_to(gaps[np.newaxis, :, :], canvas.shape).copy()
     return ImageData(np.ma.MaskedArray(canvas, full_mask), bounds=wms.bbox, crs=dst_crs_obj)
+
+
+def _read_batches(assets, wms):
+    """Group the reads needed for the assets, in order, into batches of at most `_READ_BUDGET_PIXELS` pixels.
+
+    Each read is (filename, sub_bbox, col_min, row_min, col_max, row_max). A read larger than
+    the budget gets a batch of its own.
+    """
+    batch = []
+    pixels = 0
+    for asset in assets:
+        region = _granule_pixel_region(asset["bbox"], asset["bbox_srid"], wms.bbox, wms.srid, wms.width, wms.height)
+        if region is None:
+            continue
+        sub_bbox, col_min, row_min, col_max, row_max = region
+        size = (col_max - col_min) * (row_max - row_min)
+        if batch and pixels + size > _READ_BUDGET_PIXELS:
+            yield batch
+            batch, pixels = [], 0
+        batch.append((asset["filename"], sub_bbox, col_min, row_min, col_max, row_max))
+        pixels += size
+    if batch:
+        yield batch
+
+
+def _read(fp: str, bbox: tuple, dst_crs: str, width: int, height: int):
+    """Read a granule window, keeping it for reuse only when it is small enough to be worth the memory."""
+    if width * height <= _CACHEABLE_PIXELS:
+        return _read_one(fp, bbox, dst_crs, width, height)
+    return _read_one_uncached(fp, bbox, dst_crs, width, height)
 
 
 def _granule_pixel_region(granule_bbox, granule_srid, canvas_bbox, canvas_srid, width, height):
@@ -230,6 +261,11 @@ def _to_request_crs(src_srid: int, dst_srid: int):
 @alru_cache(maxsize=config.get("tile_cache_entries"), ttl=300)
 async def _read_one(fp: str, bbox: tuple, dst_crs: str, width: int, height: int):
     """Async LRU-cached granule read with 5-min TTL; coalesces concurrent requests."""
+    return await _read_one_uncached(fp, bbox, dst_crs, width, height)
+
+
+async def _read_one_uncached(fp: str, bbox: tuple, dst_crs: str, width: int, height: int):
+    """Granule read off the event loop."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(READ_POOL, _read_one_sync, fp, bbox, dst_crs, width, height)
 
