@@ -1,13 +1,10 @@
 """Get capabilities."""
-from importlib.resources import files
 
-from fastapi.templating import Jinja2Templates
 
 from sat_wms.config import config
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.time_utils import _to_iso_duration, ceil_dt, compute_snapshot_times, floor_dt, parse_duration
-
-_templates = Jinja2Templates(directory=str(files("sat_wms").joinpath("templates")))
+from sat_wms.xml_templates import TEMPLATES
 
 
 async def generate_capabilities(
@@ -37,7 +34,7 @@ async def generate_capabilities(
             entry["time_values"] = [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in times]
         processed_layers.append(entry)
 
-    return _templates.TemplateResponse(
+    return TEMPLATES.TemplateResponse(
         request,
         "capabilities.xml.j2",
         context={

@@ -24,6 +24,15 @@ config = Config("sat_wms", defaults=[{
     "snapshot_count": 7,
     "layer_name_prefix": "",
     "max_map_pixels": 8192,
+    # Time windows (the duration prefix of the URLs) that may be requested, e.g. ["48h", "30d"].
+    # Empty: any duration is served, and clients decide how much of the archive a request spans.
+    "allowed_durations": [],
+    # Directories the catalogue entries must lie under to be opened, e.g. ["/data/imagery"].
+    # Empty: whatever the catalogue names is opened, remote URLs included.
+    "data_roots": [],
+    # How many requests may wait for a render slot (there are as many slots as CPU cores). Further
+    # requests get a 503 with Retry-After instead of joining the queue. 0: the queue is unbounded.
+    "max_waiting_renders": 0,
     "cors_allow_origins": ["*"],
 }])
 
@@ -36,6 +45,22 @@ def get_supported_crs() -> list[str]:
     if isinstance(value, str):
         return [item.strip() for item in value.split(",") if item.strip()]
     return list(value) if value else _DEFAULT_CRS
+
+
+def get_allowed_durations() -> list[str]:
+    """Return the durations that may be requested (empty: any), accepting lists and comma-separated strings."""
+    return _as_list(config.get("allowed_durations"))
+
+
+def get_data_roots() -> list[str]:
+    """Return the directories files may be read from (empty: anywhere), accepting lists and comma-separated strings."""
+    return _as_list(config.get("data_roots"))
+
+
+def _as_list(value) -> list[str]:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return list(value) if value else []
 
 
 def get_cors_allow_origins() -> list[str]:
