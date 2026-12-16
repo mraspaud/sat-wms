@@ -13,6 +13,7 @@ from fastapi import Response
 from rio_tiler.errors import TileOutsideBounds
 
 from sat_wms import timings
+from sat_wms.catalogue import Catalogue
 from sat_wms.config import config, get_supported_crs
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import (
@@ -48,7 +49,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from rio_tiler.models import ImageData
 
-# Reproject from EPSG:3575 (storage CRS) to WGS84 for ows:WGS84BoundingBox.
+# Reproject from EPSG:3575 (the working projection of the catalogue) to WGS84 for ows:WGS84BoundingBox.
 _TO_WGS84 = pyproj.Transformer.from_crs("EPSG:3575", "EPSG:4326", always_xy=True)
 
 _TILE_SIZE = 256
@@ -65,7 +66,7 @@ class TileCoord:
 
 
 async def generate_wmts_capabilities(
-    mda,
+    mda: Catalogue,
     request=None,
     online_resource: str | None = None,
     supported_crs: list[str] | None = None,
@@ -157,7 +158,7 @@ def _tms_entry(tms: morecantile.TileMatrixSet, max_zoom: int) -> dict:
 
 
 async def generate_tile(
-    mda,
+    mda: Catalogue,
     layer: str,
     tile: TileCoord,
     duration: timedelta,
@@ -316,7 +317,7 @@ def ows_exception(msg: str, code: str) -> Response:
 
 
 async def _resolve_assets(
-    mda, layer: str, bbox_list: list, src_srid: int, start_dt, end_dt, interval_min: int,
+    mda: Catalogue, layer: str, bbox_list: list, src_srid: int, start_dt, end_dt, interval_min: int,
 ) -> tuple[dict, list, list[str]]:
     """Query the DB for live assets; return (headers, assets, keys).
 

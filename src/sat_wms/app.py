@@ -10,9 +10,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from sat_wms import timings
 from sat_wms.capabilities import generate_capabilities
 from sat_wms.config import config, get_allowed_durations, get_cors_allow_origins, get_supported_crs
+from sat_wms.featureinfo import generate_feature_info, generate_tile_feature_info
 from sat_wms.local_mda import make_mda
 from sat_wms.logs import configure_logging
-from sat_wms.rendering import RenderOptions, format_from_params
+from sat_wms.rendering import INFO_EXTENSIONS, RenderOptions, format_from_params
 from sat_wms.time_utils import parse_duration
 from sat_wms.tms_registry import build_registry
 from sat_wms.wmts import TileCoord, generate_tile, generate_wmts_capabilities
@@ -36,7 +37,7 @@ async def lifespan(app: FastAPI):
         from sat_wms.mongo_mda import MongoMetadataRepository  # noqa: PLC0415
         async with AsyncMongoClient(conn_str) as client:
             collection = client.get_default_database()[config.get("mongodb_collection")]
-            app.state.mda = MongoMetadataRepository(collection, footprint_crs=config.get("footprint_crs"))
+            app.state.mda = MongoMetadataRepository(collection)
             yield
     else:
         from psycopg_pool import AsyncConnectionPool  # noqa: PLC0415
@@ -120,7 +121,7 @@ async def wmts_endpoint(duration_str: str, request: Request):
         return await _tile_feature_info(mda, layer, prefix, tile, (params.get("I"), params.get("J")), duration,
                                         params, params.get("INFOFORMAT") or params.get("INFO_FORMAT"))
 
-    if request_type and request_type.upper() != "GETTILE":
+    if request_type and request_type != "GETTILE":
         raise HTTPException(status_code=400,
                             detail="Only GetTile and GetFeatureInfo are supported at this KVP endpoint.")
 
@@ -147,7 +148,6 @@ async def wmts_feature_info_endpoint(  # noqa: PLR0913
     duration_str: str, layer: str, tms_id: str, z: int, y: int, x: int, j: str, i_and_format: str, request: Request,
 ):
     """Dispatch WMTS GetFeatureInfo requests: row J and column I of a pixel of the tile, then the format."""
-    from sat_wms.featureinfo import INFO_EXTENSIONS  # noqa: PLC0415
     duration = _duration(duration_str)
     i, _, extension = i_and_format.rpartition(".")
     if extension not in INFO_EXTENSIONS:
@@ -186,24 +186,13 @@ async def wms_endpoint(duration_str: str, request: Request):
                 layer_name_prefix=prefix,
             )
         case "GETMAP":
-            from pyproj.exceptions import CRSError  # noqa: PLC0415
-
-            from sat_wms.getmap import WmsRequestError, generate_map  # noqa: PLC0415
+            from sat_wms.getmap import generate_map  # noqa: PLC0415
             if "LAYERS" in params and prefix:
                 params = dict(params)
                 params["LAYERS"] = _strip_layer_prefix(params["LAYERS"], prefix)
-            try:
-                return await generate_map(mda, params, duration,
-                                          options=options,
-                                          range_header=request.headers.get("range"),
-                                          client_gone=request.is_disconnected)
-            except CRSError as exc:
-                return _wms_exception(str(exc), code="InvalidCRS")
-            except WmsRequestError as exc:
-                return _wms_exception(str(exc), code=exc.code)
-            except Exception:
-                logger.exception("GetMap failed")
-                return _wms_exception("An internal server error occurred.")
+            return await _answer_wms("GetMap", generate_map(
+                mda, params, duration, options=options,
+                range_header=request.headers.get("range"), client_gone=request.is_disconnected))
         case "GETFEATUREINFO":
             return await _handle_wms_feature_info(mda, params, prefix, duration)
         case _:
@@ -212,21 +201,25 @@ async def wms_endpoint(duration_str: str, request: Request):
 
 async def _handle_wms_feature_info(mda, params: dict, prefix: str, duration: timedelta) -> Response:
     """Answer a WMS GetFeatureInfo request, or explain what is wrong with it."""
-    from pyproj.exceptions import CRSError  # noqa: PLC0415
-
-    from sat_wms.featureinfo import generate_feature_info  # noqa: PLC0415
-    from sat_wms.getmap import WmsRequestError  # noqa: PLC0415
     asked_layer = params.get("QUERY_LAYERS") or params.get("LAYERS")
     params = {key: _strip_layer_prefix(value, prefix) if key in ("LAYERS", "QUERY_LAYERS") else value
               for key, value in params.items()}
+    return await _answer_wms("GetFeatureInfo", generate_feature_info(mda, params, duration, layer_title=asked_layer))
+
+
+async def _answer_wms(request_name: str, answer) -> Response:
+    """Await the `answer` to a WMS request, turning what goes wrong into a WMS ServiceException."""
+    from pyproj.exceptions import CRSError  # noqa: PLC0415
+
+    from sat_wms.getmap import WmsRequestError  # noqa: PLC0415
     try:
-        return await generate_feature_info(mda, params, duration, layer_title=asked_layer)
+        return await answer
     except CRSError as exc:
         return _wms_exception(str(exc), code="InvalidCRS")
     except WmsRequestError as exc:
         return _wms_exception(str(exc), code=exc.code)
     except Exception:
-        logger.exception("GetFeatureInfo failed")
+        logger.exception("%s failed", request_name)
         return _wms_exception("An internal server error occurred.")
 
 
@@ -248,7 +241,6 @@ def _wmts_kvp_tile(params: dict) -> tuple[TileCoord, str]:
 async def _tile_feature_info(mda, layer: str, prefix: str, tile: TileCoord, pixel: tuple, duration: timedelta,
                              params: dict, info_format: str | None) -> Response:
     """Answer a WMTS GetFeatureInfo request for the (I, J) `pixel` of `tile`."""
-    from sat_wms.featureinfo import generate_tile_feature_info  # noqa: PLC0415
     if None in pixel:
         raise HTTPException(status_code=400, detail="I and J are required.")
     return await generate_tile_feature_info(

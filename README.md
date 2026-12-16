@@ -99,8 +99,8 @@ server reads these fields and ignores the rest:
 - `productname` is the layer name and `start_time` (a date, in UTC) the granule time.
 - `uri` is opened as a local path when it is a plain path, `file://` or `ssh://host/path` (the form
   pytroll-db records); other schemes such as `s3://` are passed on unchanged.
-- `footprint` is the outline of the data, precomputed in the projection given by
-  `SAT_WMS_FOOTPRINT_CRS`: its bounds as numbers and its shape as WKT. Documents without a
+- `footprint` is the outline of the data, precomputed in EPSG:3575, the working
+  projection of the server: its bounds as numbers and its shape as WKT. Documents without a
   footprint, or with one in another projection, are ignored. The
   [trollflow2-footprint](https://github.com/mraspaud/trollflow2-footprint) plugin adds this block
   to the messages.
@@ -194,7 +194,6 @@ All settings are read from environment variables at startup with the prefix `SAT
 |---|---|---|
 | `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string, `mongodb://` URL, or path to a `.csv` catalogue |
 | `SAT_WMS_MONGODB_COLLECTION` | `products` | Collection holding the product documents when the database URL is a MongoDB one |
-| `SAT_WMS_FOOTPRINT_CRS` | `EPSG:3575` | Projection the footprints of the MongoDB documents must be in |
 | `SAT_WMS_BASE_URL` | `http://localhost:8000` | Public base URL included in `OnlineResource` |
 | `SAT_WMS_WMS_TITLE` | `Sat-WMS` | Base service title in GetCapabilities (duration suffix appended automatically) |
 | `SAT_WMS_GRANULE_INTERVAL` | `5m` | Granule repeat cycle (`5m`, `10m`, `15m`, `1h`, …) |
@@ -405,10 +404,7 @@ Sentinel-1 IW granules need to be in Cloud-Optimized GeoTIFF format with a prope
 
 sat-wms automatically handles COGs that carry **GCPs in EPSG:4326** and no affine transform (the native output of many SAR processors).
 
-- **WMTS tiles:** the tile is warped straight from the file, with a thin plate spline through the GCPs, from the overview whose pixels fit those of the tile (the coarsest one that is at most 10 % coarser than the tile).
-- **WMS GetMap:** the file is pre-wrapped in a `WarpedVRT` targeting the requested CRS before it is passed to `rio-tiler`, so that GDAL selects overviews in metres rather than degrees, which prevents pixelation at high latitudes.
-
-Both give the same image; the one-step read of the tiles is several times faster.
+The tile or the map is warped straight from the file, with a thin plate spline through the GCPs, from the overview whose pixels fit those asked for (the coarsest one that is at most 10 % coarser).
 
 No configuration is needed.  Files with a conventional affine CRS are passed through unchanged.
 

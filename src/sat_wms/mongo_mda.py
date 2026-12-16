@@ -15,7 +15,7 @@ messages published by trollflow2 (for example by pytroll-db). The fields used ar
     }
 
 The footprint is expected to be precomputed in the working projection of the server
-(``footprint_crs``), documents with a footprint in another projection are ignored.
+(EPSG:3575), documents with a footprint in another projection, or without ``uri``, are ignored.
 """
 import math
 from functools import lru_cache

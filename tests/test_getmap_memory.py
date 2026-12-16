@@ -101,5 +101,5 @@ async def test_an_empty_image_is_made_off_the_event_loop(monkeypatch):
 
 def test_an_8k_screen_fits_the_default_image_size_limit():
     from sat_wms.config import config
-    gm._parse_params(PARAMS | {"WIDTH": "7680", "HEIGHT": "4320"})
+    gm.parse_wms_params(PARAMS | {"WIDTH": "7680", "HEIGHT": "4320"})
     assert int(config.get("max_map_pixels")) >= 7680  # noqa: PLR2004

@@ -21,9 +21,8 @@ config = Config("sat_wms", defaults=[{
     "tile_read_batch_size": 4,
     "products_table_name": "public.products_sat",
     # MongoDB catalogue (database_url starting with mongodb://): the collection holding the
-    # recorded product messages, and the CRS their precomputed footprints must be in.
+    # recorded product messages.
     "mongodb_collection": "products",
-    "footprint_crs": "EPSG:3575",
     # Disk tile cache: set tile_cache_dir to a writable path to enable.
     "tile_cache_dir": "",
     "tile_cache_ttl_days": 7,

@@ -11,8 +11,9 @@ import morecantile
 from fastapi import Response
 
 from sat_wms import timings
-from sat_wms.getmap import WmsRequestError, _parse_params
-from sat_wms.rendering import INFO_EXTENSIONS, INFO_FORMATS  # noqa: F401 - INFO_EXTENSIONS is used by the app
+from sat_wms.catalogue import Catalogue
+from sat_wms.getmap import WmsRequestError, parse_wms_params
+from sat_wms.rendering import INFO_FORMATS
 from sat_wms.time_utils import parse_time_window
 from sat_wms.wmts import TileCoord, ows_exception, validate_tile
 from sat_wms.xml_templates import TEMPLATES
@@ -21,7 +22,9 @@ from sat_wms.xml_templates import TEMPLATES
 _CACHE_CONTROL = "public, max-age=60"
 
 
-async def generate_feature_info(mda, params: dict, duration: timedelta, *, layer_title: str | None = None) -> Response:
+async def generate_feature_info(
+    mda: Catalogue, params: dict, duration: timedelta, *, layer_title: str | None = None,
+) -> Response:
     """Handle a WMS GetFeatureInfo request.
 
     `layer_title` is the name of the layer as the client knows it, when it differs from LAYERS.
@@ -31,7 +34,7 @@ async def generate_feature_info(mda, params: dict, duration: timedelta, *, layer
     """
     if "QUERY_LAYERS" in params:
         params = params | {"LAYERS": params["QUERY_LAYERS"]}
-    wms = _parse_params(params)
+    wms = parse_wms_params(params)
     info_format = params.get("INFO_FORMAT") or INFO_FORMATS[0]
     if info_format not in INFO_FORMATS:
         raise WmsRequestError(f"INFO_FORMAT must be one of {', '.join(INFO_FORMATS)}.", code="InvalidFormat")
@@ -46,7 +49,7 @@ async def generate_feature_info(mda, params: dict, duration: timedelta, *, layer
 
 
 async def generate_tile_feature_info(
-    mda, layer: str, tile: TileCoord, pixel: tuple[str, str], duration: timedelta, *,
+    mda: Catalogue, layer: str, tile: TileCoord, pixel: tuple[str, str], duration: timedelta, *,
     time_str: str | None = None, info_format: str | None = None, layer_title: str | None = None,
     max_zoom: int,
 ) -> Response:
@@ -79,7 +82,7 @@ async def generate_tile_feature_info(
     return await _describe_scene(mda, layer, point, tms.crs.to_epsg(), window, info_format, layer_title)
 
 
-async def _describe_scene(mda, layer_name, point, srid, window, info_format, layer_title) -> Response:
+async def _describe_scene(mda: Catalogue, layer_name, point, srid, window, info_format, layer_title) -> Response:
     """Ask the catalogue for the scene shown at `point` and describe it in `info_format`."""
     x, y = point
     with timings.stage("catalogue"):

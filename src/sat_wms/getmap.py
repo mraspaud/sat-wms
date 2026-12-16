@@ -14,6 +14,7 @@ from rasterio.crs import CRS
 from rio_tiler.models import ImageData
 
 from sat_wms import timings
+from sat_wms.catalogue import Catalogue
 from sat_wms.config import config, get_supported_crs
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
@@ -68,7 +69,7 @@ class WmsParams:
 
 
 async def generate_map(
-    mda, params: dict, duration: timedelta, *,
+    mda: Catalogue, params: dict, duration: timedelta, *,
     options: RenderOptions = DEFAULT_RENDER_OPTIONS, range_header: str | None = None, client_gone=None,
 ) -> Response:
     """Handle a WMS GetMap request.
@@ -76,7 +77,7 @@ async def generate_map(
     `client_gone` is an async callable telling whether the client has closed the connection
     (e.g. ``request.is_disconnected``): rendering is skipped or abandoned once it has.
     """
-    wms = _parse_params(params)
+    wms = parse_wms_params(params)
     if options.force_webp:
         wms = dataclasses.replace(wms, fmt="WEBP")
     try:
@@ -117,7 +118,7 @@ async def generate_map(
     return Response(content=image, media_type=media_type, headers=headers)
 
 
-def _parse_params(params: dict) -> WmsParams:
+def parse_wms_params(params: dict) -> WmsParams:
     """Parse and validate raw WMS query parameters.
 
     Raises:
