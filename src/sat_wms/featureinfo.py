@@ -1,4 +1,4 @@
-"""GetFeatureInfo request handler: which scene of the mosaic is shown at a point of a map.
+"""GetFeatureInfo request handlers: which scene of the mosaic is shown at a point of a map or a tile.
 
 The answer comes from the catalogue alone (the newest scene of the time window whose footprint
 covers the point), no image is opened. Along a scene's edge, where a footprint can be slightly
@@ -7,13 +7,18 @@ wider than the data, the map may therefore show the scene underneath.
 import json
 from datetime import timedelta, timezone
 
+import morecantile
 from fastapi import Response
 
 from sat_wms.getmap import WmsRequestError, _parse_params
 from sat_wms.time_utils import parse_time_window
+from sat_wms.wmts import TileCoord, _ows_exception, _validate_tile
 from sat_wms.xml_templates import TEMPLATES
 
 INFO_FORMATS = ("application/json", "text/html", "text/plain")
+
+# The extension that stands for each format in the REST address of a tile's feature info.
+INFO_EXTENSIONS = {"json": "application/json", "html": "text/html", "txt": "text/plain"}
 
 # The answer changes when a newer scene arrives over the point.
 _CACHE_CONTROL = "public, max-age=60"
@@ -39,8 +44,49 @@ async def generate_feature_info(mda, params: dict, duration: timedelta, *, layer
     except ValueError as exc:
         raise WmsRequestError(str(exc)) from exc
 
-    scene = await mda.get_scene_at(wms.layer_name, x, y, start_dt, end_dt, src_srid=wms.srid)
-    properties = _properties(layer_title or wms.layer_name, scene)
+    return await _describe_scene(mda, wms.layer_name, (x, y), wms.srid, (start_dt, end_dt), info_format,
+                                 layer_title)
+
+
+async def generate_tile_feature_info(
+    mda, layer: str, tile: TileCoord, pixel: tuple[str, str], duration: timedelta, *,
+    time_str: str | None = None, info_format: str | None = None, layer_title: str | None = None,
+    max_zoom: int,
+) -> Response:
+    """Handle a WMTS GetFeatureInfo request for `pixel`, the (I, J) column and row of a pixel of `tile`.
+
+    Mistakes in the request are answered with an OWS exception report.
+    """
+    tms, error = _validate_tile(tile, max_zoom)
+    if error is not None:
+        return error
+    info_format = info_format or INFO_FORMATS[0]
+    if info_format not in INFO_FORMATS:
+        return _ows_exception(f"InfoFormat must be one of {', '.join(INFO_FORMATS)}.", "InvalidParameterValue")
+    try:
+        column, row = int(pixel[0]), int(pixel[1])
+    except (TypeError, ValueError):
+        return _ows_exception("I and J must be the column and row of a pixel of the tile.", "InvalidParameterValue")
+    matrix = tms.matrix(tile.z)
+    if not (0 <= column < matrix.tileWidth and 0 <= row < matrix.tileHeight):
+        return _ows_exception(f"I and J must be within the {matrix.tileWidth} columns by {matrix.tileHeight} rows "
+                              "of a tile.", "PointIJOutOfRange")
+    try:
+        window = parse_time_window(time_str, duration)
+    except ValueError as exc:
+        return _ows_exception(str(exc), "InvalidParameterValue")
+
+    bounds = tms.xy_bounds(morecantile.Tile(tile.x, tile.y, tile.z))
+    point = (bounds.left + (column + 0.5) / matrix.tileWidth * (bounds.right - bounds.left),
+             bounds.top - (row + 0.5) / matrix.tileHeight * (bounds.top - bounds.bottom))
+    return await _describe_scene(mda, layer, point, tms.crs.to_epsg(), window, info_format, layer_title)
+
+
+async def _describe_scene(mda, layer_name, point, srid, window, info_format, layer_title) -> Response:
+    """Ask the catalogue for the scene shown at `point` and describe it in `info_format`."""
+    x, y = point
+    scene = await mda.get_scene_at(layer_name, x, y, *window, src_srid=srid)
+    properties = _properties(layer_title or layer_name, scene)
     return Response(content=_RENDERERS[info_format](properties, x, y), media_type=info_format,
                     headers={"Cache-Control": _CACHE_CONTROL})
 

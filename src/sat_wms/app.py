@@ -109,8 +109,14 @@ async def wmts_endpoint(duration_str: str, request: Request):
             layer_name_prefix=prefix,
         )
 
+    if request_type == "GETFEATUREINFO":
+        tile, layer = _wmts_kvp_tile(params)
+        return await _tile_feature_info(mda, layer, prefix, tile, (params.get("I"), params.get("J")), duration,
+                                        params, params.get("INFOFORMAT") or params.get("INFO_FORMAT"))
+
     if request_type and request_type.upper() != "GETTILE":
-        raise HTTPException(status_code=400, detail="Only GetTile is supported at this KVP endpoint.")
+        raise HTTPException(status_code=400,
+                            detail="Only GetTile and GetFeatureInfo are supported at this KVP endpoint.")
 
     return await _handle_wmts_get_tile(mda, params, prefix, duration, request)
 
@@ -128,6 +134,21 @@ async def wmts_tile_endpoint(
     return await _dispatch_get_tile(
         mda, _strip_layer_prefix(layer, prefix), tile, params, duration, request,
     )
+
+
+@app.get("/{duration_str}/wmts/{layer}/{tms_id}/{z}/{y}/{x}/{j}/{i_and_format}")
+async def wmts_feature_info_endpoint(  # noqa: PLR0913
+    duration_str: str, layer: str, tms_id: str, z: int, y: int, x: int, j: str, i_and_format: str, request: Request,
+):
+    """Dispatch WMTS GetFeatureInfo requests: row J and column I of a pixel of the tile, then the format."""
+    from sat_wms.featureinfo import INFO_EXTENSIONS  # noqa: PLC0415
+    duration = _duration(duration_str)
+    i, _, extension = i_and_format.rpartition(".")
+    if extension not in INFO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"The address must end in one of {', '.join(INFO_EXTENSIONS)}.")
+    prefix = config.get("layer_name_prefix") or ""
+    return await _tile_feature_info(request.app.state.mda, layer, prefix, TileCoord(tms_id, z, y, x), (i, j),
+                                    duration, _uppercase_params(request), INFO_EXTENSIONS[extension])
 
 
 @app.get("/{duration_str}/")
@@ -203,11 +224,9 @@ async def _handle_wms_feature_info(mda, params: dict, prefix: str, duration: tim
         return _wms_exception("An internal server error occurred.")
 
 
-async def _handle_wmts_get_tile(
-    mda, params: dict, prefix: str, duration: timedelta, request: Request,
-) -> Response:
-    """Parse WMTS KVP GetTile parameters and dispatch to generate_tile."""
-    layer = _strip_layer_prefix(params.get("LAYER") or "", prefix)
+def _wmts_kvp_tile(params: dict) -> tuple[TileCoord, str]:
+    """The tile and the layer (as the client names it) of a WMTS KVP request."""
+    layer = params.get("LAYER") or ""
     tms_id = params.get("TILEMATRIXSET")
     z_str = params.get("TILEMATRIX")
     y_str = params.get("TILEROW")
@@ -215,10 +234,30 @@ async def _handle_wmts_get_tile(
     if not layer or None in (tms_id, z_str, y_str, x_str):
         raise HTTPException(status_code=400, detail="Missing required WMTS KVP parameters.")
     try:
-        tile = TileCoord(tms_id, int(z_str), int(y_str), int(x_str))
+        return TileCoord(tms_id, int(z_str), int(y_str), int(x_str)), layer
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="TILEMATRIX, TILEROW, TILECOL must be integers.") from exc
 
+
+async def _tile_feature_info(mda, layer: str, prefix: str, tile: TileCoord, pixel: tuple, duration: timedelta,
+                             params: dict, info_format: str | None) -> Response:
+    """Answer a WMTS GetFeatureInfo request for the (I, J) `pixel` of `tile`."""
+    from sat_wms.featureinfo import generate_tile_feature_info  # noqa: PLC0415
+    if None in pixel:
+        raise HTTPException(status_code=400, detail="I and J are required.")
+    return await generate_tile_feature_info(
+        mda, _strip_layer_prefix(layer, prefix), tile, pixel, duration,
+        time_str=params.get("TIME"), info_format=info_format, layer_title=layer,
+        max_zoom=RenderOptions.from_config().wmts_max_zoom,
+    )
+
+
+async def _handle_wmts_get_tile(
+    mda, params: dict, prefix: str, duration: timedelta, request: Request,
+) -> Response:
+    """Parse WMTS KVP GetTile parameters and dispatch to generate_tile."""
+    tile, layer = _wmts_kvp_tile(params)
+    layer = _strip_layer_prefix(layer, prefix)
     return await _dispatch_get_tile(mda, layer, tile, params, duration, request)
 
 
