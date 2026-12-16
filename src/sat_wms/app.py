@@ -177,8 +177,30 @@ async def wms_endpoint(duration_str: str, request: Request):
             except Exception:
                 logger.exception("GetMap failed")
                 return _wms_exception("An internal server error occurred.")
+        case "GETFEATUREINFO":
+            return await _handle_wms_feature_info(mda, params, prefix, duration)
         case _:
             return Response("Unknown REQUEST type", status_code=400)
+
+
+async def _handle_wms_feature_info(mda, params: dict, prefix: str, duration: timedelta) -> Response:
+    """Answer a WMS GetFeatureInfo request, or explain what is wrong with it."""
+    from pyproj.exceptions import CRSError  # noqa: PLC0415
+
+    from sat_wms.featureinfo import generate_feature_info  # noqa: PLC0415
+    from sat_wms.getmap import WmsRequestError  # noqa: PLC0415
+    asked_layer = params.get("QUERY_LAYERS") or params.get("LAYERS")
+    params = {key: _strip_layer_prefix(value, prefix) if key in ("LAYERS", "QUERY_LAYERS") else value
+              for key, value in params.items()}
+    try:
+        return await generate_feature_info(mda, params, duration, layer_title=asked_layer)
+    except CRSError as exc:
+        return _wms_exception(str(exc), code="InvalidCRS")
+    except WmsRequestError as exc:
+        return _wms_exception(str(exc), code=exc.code)
+    except Exception:
+        logger.exception("GetFeatureInfo failed")
+        return _wms_exception("An internal server error occurred.")
 
 
 async def _handle_wmts_get_tile(
