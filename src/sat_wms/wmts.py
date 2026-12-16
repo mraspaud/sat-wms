@@ -30,6 +30,7 @@ from sat_wms.rendering import (
     is_range_probe,
     range_probe_response,
     read_cog,
+    read_gcp_part,
     render_slot,
 )
 from sat_wms.tile_cache import TileCache
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
 
 # Reproject from EPSG:3575 (storage CRS) to WGS84 for ows:WGS84BoundingBox.
 _TO_WGS84 = pyproj.Transformer.from_crs("EPSG:3575", "EPSG:4326", always_xy=True)
+
+_TILE_SIZE = 256
 
 
 @dataclass(frozen=True)
@@ -340,12 +343,12 @@ async def _read_tile(fp: str, tms_id: str, x: int, y: int, z: int):
 
 
 def _read_tile_sync(fp: str, tms_id: str, x: int, y: int, z: int):
-    """Read a 256×256 tile from a COG via COGReader.tile() (runs in a thread).
+    """Read a 256×256 tile from a COG (runs in a thread).
 
-    The dataset is pre-wrapped (when it carries GCPs) in a WarpedVRT targeting the TMS
-    CRS so GDAL overview selection operates in metres rather than degrees, preventing
-    pixelation at high latitudes. Returns None if the file is missing or the tile is
-    outside the granule bounds.
+    A scene with a CRS is read by COGReader.tile(). A scene georeferenced by GCPs (satellite
+    projection) is warped straight onto the tile from the overview that fits it: going through
+    a warped view of the whole scene first gives the same image but takes several times longer.
+    Returns None if the file is missing or the tile is outside the granule bounds.
     """
     tms = get_by_name(tms_id)
 
@@ -355,4 +358,7 @@ def _read_tile_sync(fp: str, tms_id: str, x: int, y: int, z: int):
         except TileOutsideBounds:
             return None
 
-    return read_cog(fp, tms.crs, read, tms=tms)
+    def read_gcp_scene(src):
+        return read_gcp_part(fp, src, tms.crs, tuple(tms.xy_bounds(morecantile.Tile(x, y, z))), _TILE_SIZE, _TILE_SIZE)
+
+    return read_cog(fp, tms.crs, read, tms=tms, gcp_read=read_gcp_scene)

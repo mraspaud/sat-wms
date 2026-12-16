@@ -189,7 +189,72 @@ def _is_under(filename: str, roots: list[str]) -> bool:
     return any(os.path.commonpath([resolved, root]) == root for root in roots)
 
 
-def read_cog(fp: str, dst_crs, read, *, tms=None):
+# A scene may be read at an overview whose pixels are at most this much larger than the pixels asked for.
+_OVERVIEW_TOLERANCE = 1.1
+
+
+def read_gcp_part(fp: str, src, dst_crs, bounds, width: int, height: int):
+    """Warp the part of a scene that is georeferenced by ground control points onto a grid, in one step.
+
+    `src` is the opened scene and `bounds` (left, bottom, right, top) the extent of the grid of
+    `width` × `height` pixels in `dst_crs`. The scene is read at the overview that fits the pixel
+    size of the grid and warped once, with a thin plate spline through the control points. This
+    gives the same image as reading through a warped view of the whole scene, several times faster.
+    Returns None when the grid is outside the scene.
+    """
+    import rasterio  # noqa: PLC0415
+    from affine import Affine  # noqa: PLC0415
+    from rasterio.enums import Resampling  # noqa: PLC0415
+    from rasterio.warp import reproject  # noqa: PLC0415
+    from rasterio.warp import transform as transform_points  # noqa: PLC0415
+
+    gcps, gcp_crs = src.gcps
+    left, bottom, right, top = bounds
+    xs, ys = transform_points(gcp_crs, dst_crs, [gcp.x for gcp in gcps], [gcp.y for gcp in gcps])
+    xs, ys = np.asarray(xs), np.asarray(ys)
+    inside = np.isfinite(xs) & np.isfinite(ys)
+    if not inside.any() or xs[inside].max() < left or xs[inside].min() > right \
+            or ys[inside].max() < bottom or ys[inside].min() > top:
+        return None
+
+    pixel_size = max((right - left) / width, (top - bottom) / height)
+    level = _overview_level(src, _scene_pixel_size(gcps, xs, ys), pixel_size)
+    grid = Affine((right - left) / width, 0, left, 0, -(top - bottom) / height, top)
+    with contextlib.ExitStack() as stack:
+        if level is not None:
+            src = stack.enter_context(rasterio.open(fp, overview_level=level))
+        warped = np.zeros((src.count + 1, height, width), dtype=src.dtypes[0])
+        reproject(rasterio.band(src, list(src.indexes)), warped, gcps=src.gcps[0], src_crs=gcp_crs, tps=True,
+                  dst_transform=grid, dst_crs=dst_crs, dst_alpha=src.count + 1, resampling=Resampling.bilinear)
+    no_data = warped[-1] == 0
+    if no_data.all():
+        return None
+    mask = np.broadcast_to(no_data, warped[:-1].shape)
+    return ImageData(np.ma.MaskedArray(warped[:-1], mask=mask.copy()), crs=dst_crs, bounds=(left, bottom, right, top))
+
+
+def _scene_pixel_size(gcps, xs, ys) -> float:
+    """Estimate the size of the pixels of a scene, in the units of the control points given as `xs`, `ys`."""
+    cols = np.array([gcp.col for gcp in gcps])
+    rows = np.array([gcp.row for gcp in gcps])
+    pixels = np.hypot(np.diff(cols), np.diff(rows))
+    distances = np.hypot(np.diff(xs), np.diff(ys))
+    usable = (pixels > 0) & np.isfinite(distances)
+    if not usable.any():
+        return 0.0
+    return float(np.median(distances[usable] / pixels[usable]))
+
+
+def _overview_level(src, scene_pixel_size: float, pixel_size: float) -> int | None:
+    """Pick the coarsest overview of `src` whose pixels are not larger than the pixels asked for, None for full size."""
+    level = None
+    for number, factor in enumerate(src.overviews(1)):
+        if scene_pixel_size * factor <= pixel_size * _OVERVIEW_TOLERANCE:
+            level = number
+    return level
+
+
+def read_cog(fp: str, dst_crs, read, *, tms=None, gcp_read=None):
     """Open a COG and apply `read(cog)`, returning None if the file is missing on disk.
 
     Rasters carrying GCPs (e.g. raw SAR granules) are pre-wrapped in a WarpedVRT
@@ -197,11 +262,12 @@ def read_cog(fp: str, dst_crs, read, *, tms=None):
     units. `read` is the caller's read strategy (e.g. ``cog.part(...)`` or
     ``cog.tile(...)``) and may itself return None for out-of-bounds reads. When `tms`
     is given it is forwarded to COGReader; otherwise COGReader keeps its own default.
+    When `gcp_read` is given, rasters carrying GCPs are read with ``gcp_read(src)`` instead,
+    without the WarpedVRT.
 
     Imports are local so this stays cheap to import and so the thread-pool callers
     (and test monkeypatches of rasterio/rio_tiler) resolve the real objects at call time.
     """
-    import contextlib  # noqa: PLC0415
     import logging  # noqa: PLC0415
 
     import rasterio  # noqa: PLC0415
@@ -215,6 +281,8 @@ def read_cog(fp: str, dst_crs, read, *, tms=None):
             with contextlib.ExitStack() as stack:
                 src = stack.enter_context(rasterio.open(fp))
                 gcps, gcp_crs = src.gcps
+                if gcps and gcp_read is not None:
+                    return gcp_read(src)
                 if gcps:
                     dataset = stack.enter_context(
                         WarpedVRT(src, src_crs=gcp_crs, src_transform=from_gcps(gcps),
