@@ -14,10 +14,14 @@ messages published by trollflow2 (for example by pytroll-db). The fields used ar
         },
     }
 
-The footprint is expected to be precomputed in the working projection of the server
-(EPSG:3575), documents with a footprint in another projection, or without ``uri``, are ignored.
+The footprints of a layer are expected to be precomputed in one projection, named by their
+``crs``: the server takes it from the documents. Should a layer have footprints in several
+projections, that of its newest scene is used, the others are left out, and a warning says so.
+Documents without ``uri`` or footprint are ignored.
 """
+import logging
 import math
+import time
 from functools import lru_cache
 from urllib.parse import urlparse
 
@@ -25,23 +29,59 @@ import shapely
 from pyproj import CRS, Transformer
 from shapely.geometry import box
 
-DEFAULT_FOOTPRINT_CRS = "EPSG:3575"
+logger = logging.getLogger(__name__)
+
+# How long, in seconds, the projection found for a layer is relied on before it is looked up again.
+_PROJECTION_KEPT_FOR = 300.0
 
 
 class MongoMetadataRepository:
     """Repository reading product metadata from a MongoDB collection."""
 
-    def __init__(self, collection, footprint_crs=DEFAULT_FOOTPRINT_CRS):
-        """Initialise with a pymongo AsyncCollection and the CRS the footprints are stored in."""
+    def __init__(self, collection):
+        """Initialise with a pymongo AsyncCollection."""
         self._collection = collection
-        self._footprint_crs = footprint_crs
+        self._projections = {}
+        self._mixed = {}
 
-    def _files(self, layer_name=None, start_dt=None, end_dt=None):
-        """Query for the documents that name a file and have a footprint in the working projection.
+    async def _projection_of(self, layer_name):
+        """Return the projection the footprints of a layer are in, None for a layer without footprints.
 
-        Narrowed to a layer, and to a time window, when these are given.
+        It is looked up in the collection now and then, not for every request.
         """
-        query = {"footprint.crs": self._footprint_crs, "uri": {"$type": "string"}}
+        known = self._projections.get(layer_name)
+        if known is not None and known[0] > time.monotonic():
+            return known[1]
+        # Both steps are answered from the index on (footprint.crs, productname, start_time).
+        newest_in = {}
+        for crs in await self._collection.distinct("footprint.crs"):
+            if not isinstance(crs, str):
+                continue
+            newest = await self._collection.find_one(self._files(crs, layer_name), sort=[("start_time", -1)],
+                                                     projection={"start_time": True})
+            if newest is not None:
+                newest_in[crs] = newest["start_time"]
+        found = sorted(newest_in)
+        projection = max(found, key=newest_in.get) if found else None
+        self._remember(layer_name, found, projection)
+        return projection
+
+    def _remember(self, layer_name, found, projection):
+        """Keep the projection of a layer for a while, and warn (once) when it has footprints in several."""
+        self._projections[layer_name] = (time.monotonic() + _PROJECTION_KEPT_FOR, projection)
+        if len(found) > 1 and self._mixed.get(layer_name) != (found, projection):
+            logger.warning("Layer %s has footprints in several projections (%s): only those in %s, "
+                           "the projection of its newest scene, are served.", layer_name, ", ".join(found), projection)
+        self._mixed[layer_name] = (found, projection)
+
+    @staticmethod
+    def _files(projection=None, layer_name=None, start_dt=None, end_dt=None):
+        """Query for the documents that name a file and have a footprint.
+
+        Narrowed to the footprints in a projection, to a layer, and to a time window, when these are given.
+        """
+        query = {"footprint.crs": projection if projection is not None else {"$type": "string"},
+                 "uri": {"$type": "string"}}
         if layer_name is not None:
             query["productname"] = layer_name
         if start_dt is not None:
@@ -49,11 +89,11 @@ class MongoMetadataRepository:
         return query
 
     async def get_layers(self):
-        """Return layer summaries: name, time extent, spatial extent."""
+        """Return layer summaries: name, time extent, spatial extent and the projection that extent is in."""
         pipeline = [
             {"$match": self._files()},
             {"$group": {
-                "_id": "$productname",
+                "_id": {"name": "$productname", "crs": "$footprint.crs"},
                 "start_time": {"$min": "$start_time"},
                 "end_time": {"$max": "$start_time"},
                 "minx": {"$min": "$footprint.minx"},
@@ -62,21 +102,30 @@ class MongoMetadataRepository:
                 "maxy": {"$max": "$footprint.maxy"},
             }},
         ]
-        cursor = await self._collection.aggregate(pipeline)
-        return [
-            {
-                "layer_name": group["_id"],
-                "start_time": group["start_time"],
-                "end_time": group["end_time"],
-                "bbox": "BOX({} {}, {} {})".format(*(float(group[key]) for key in ("minx", "miny", "maxx", "maxy"))),
-            }
-            async for group in cursor
-        ]
+        by_layer = {}
+        async for group in await self._collection.aggregate(pipeline):
+            by_layer.setdefault(group["_id"]["name"], []).append(group)
+        layers = []
+        for name, groups in by_layer.items():
+            newest = max(groups, key=lambda group: group["end_time"])
+            projection = newest["_id"]["crs"]
+            self._remember(name, sorted(group["_id"]["crs"] for group in groups), projection)
+            layers.append({
+                "layer_name": name,
+                "start_time": newest["start_time"],
+                "end_time": newest["end_time"],
+                "bbox": "BOX({} {}, {} {})".format(*(float(newest[key]) for key in ("minx", "miny", "maxx", "maxy"))),
+                "bbox_crs": projection,
+            })
+        return layers
 
     async def get_latest_time(self, layer_name):
         """Return the timestamp of the most recent granule for a layer, or None."""
+        projection = await self._projection_of(layer_name)
+        if projection is None:
+            return None
         newest = await self._collection.find_one(
-            self._files(layer_name),
+            self._files(projection, layer_name),
             sort=[("start_time", -1)],
             projection={"start_time": True},
         )
@@ -84,11 +133,12 @@ class MongoMetadataRepository:
 
     async def get_map_assets(self, layer_name, bbox_list, start_dt, end_dt, src_srid=3575):
         """Return assets (filename + bbox) of granules intersecting the bbox within the time window."""
-        if not all(map(math.isfinite, bbox_list)):
+        projection = await self._projection_of(layer_name)
+        if projection is None or not all(map(math.isfinite, bbox_list)):
             return []
         request_crs = f"EPSG:{src_srid}"
-        query = self._files(layer_name, start_dt, end_dt)
-        requested = _reproject_box(bbox_list, request_crs, self._footprint_crs)
+        query = self._files(projection, layer_name, start_dt, end_dt)
+        requested = _reproject_box(bbox_list, request_crs, projection)
         if requested is not None:
             minx, miny, maxx, maxy = requested.bounds
             query.update({
@@ -103,7 +153,7 @@ class MongoMetadataRepository:
             footprint = shapely.from_wkt(document["footprint"]["geometry"])
             if requested is not None and not requested.intersects(footprint):
                 continue
-            bbox = _bounds_in(footprint, self._footprint_crs, request_crs)
+            bbox = _bounds_in(footprint, projection, request_crs)
             if bbox is None:
                 continue
             assets.append({"filename": uri_to_filename(document["uri"]), "bbox": bbox, "bbox_srid": src_srid})
@@ -114,12 +164,15 @@ class MongoMetadataRepository:
 
         This is the scene a map of that window shows at the point, as far as the footprints tell.
         """
+        projection = await self._projection_of(layer_name)
+        if projection is None:
+            return None
         request_crs = f"EPSG:{src_srid}"
-        if request_crs != self._footprint_crs:
-            x, y = _transformer(request_crs, self._footprint_crs).transform(x, y)
+        if request_crs != projection:
+            x, y = _transformer(request_crs, projection).transform(x, y)
         if not (math.isfinite(x) and math.isfinite(y)):
             return None
-        query = self._files(layer_name, start_dt, end_dt) | {
+        query = self._files(projection, layer_name, start_dt, end_dt) | {
             "footprint.minx": {"$lte": x}, "footprint.maxx": {"$gte": x},
             "footprint.miny": {"$lte": y}, "footprint.maxy": {"$gte": y},
         }

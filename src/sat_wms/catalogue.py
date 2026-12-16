@@ -2,17 +2,18 @@
 from datetime import datetime
 from typing import Protocol
 
+# The projection the bounding box of a layer is in when its catalogue does not name one.
+DEFAULT_BBOX_CRS = "EPSG:3575"
+
 
 class Catalogue(Protocol):
-    """The queries a catalogue backend (PostGIS, MongoDB or a CSV file) answers.
-
-    Footprints are kept in the working projection of the server, EPSG:3575.
-    """
+    """The queries a catalogue backend (PostGIS, MongoDB or a CSV file) answers."""
 
     async def get_layers(self) -> list[dict]:
         """Summarise each layer: ``layer_name``, ``start_time``, ``end_time`` and ``bbox``.
 
-        The bbox is a PostGIS ``BOX(minx miny, maxx maxy)`` string in the working projection.
+        The bbox is a PostGIS ``BOX(minx miny, maxx maxy)`` string in the projection named by
+        ``bbox_crs``, EPSG:3575 when the summary has no such entry.
         """
 
     async def get_latest_time(self, layer_name: str) -> datetime | None:

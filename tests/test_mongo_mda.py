@@ -68,10 +68,11 @@ async def test_layers_summarise_time_range_and_extent_per_product(products):
 
 
 @pytest.mark.asyncio
-async def test_layers_ignore_documents_with_a_footprint_in_another_crs(products):
+async def test_layers_ignore_older_documents_with_a_footprint_in_another_crs(products):
     await products.insert_many([
         make_document(uri="/data/a.tiff", bounds=(0, 10, 100, 200)),
-        make_document(uri="/data/b.tiff", bounds=(-9e6, -9e6, 9e6, 9e6), crs="EPSG:3031"),
+        make_document(uri="/data/b.tiff", bounds=(-9e6, -9e6, 9e6, 9e6), crs="EPSG:3031",
+                      start_time=datetime(2026, 12, 9, 16, 5)),
         {"uri": "/data/no-footprint.tiff", "productname": "sar-ice-log", "start_time": datetime(2026, 12, 9)},
     ])
     mda = MongoMetadataRepository(products)
@@ -151,7 +152,7 @@ async def test_map_assets_use_the_footprint_shape_and_not_only_its_bounds(produc
 async def test_map_assets_ignore_documents_without_a_usable_footprint(products):
     await products.insert_many([
         make_document(uri="/data/a.tiff"),
-        make_document(uri="/data/south.tiff", crs="EPSG:3031"),
+        make_document(uri="/data/south.tiff", crs="EPSG:3031", start_time=datetime(2026, 12, 9, 16, 5)),
         {"uri": "/data/no-footprint.tiff", "productname": "sar-ice-log", "start_time": datetime(2026, 12, 9, 16, 30)},
     ])
     mda = MongoMetadataRepository(products)
@@ -354,3 +355,56 @@ async def test_documents_that_name_no_file_are_left_out(products):
     assert await mda.get_latest_time("sar-ice-log") == datetime(2026, 12, 9, 16, 0)
     assert (await mda.get_scene_at("sar-ice-log", 50_000, 50_000, *window))["time"] == datetime(2026, 12, 9, 16, 0)
     assert (await mda.get_layers())[0]["end_time"] == datetime(2026, 12, 9, 16, 0)
+
+
+# In EPSG:3031 (Antarctic polar stereographic): a box around 45°E, 75°S.
+ANTARCTIC_3031 = (1_000_000.0, 1_000_000.0, 1_400_000.0, 1_400_000.0)
+
+
+@pytest.mark.asyncio
+async def test_a_layer_is_served_from_footprints_in_whichever_projection_they_are_in(products):
+    await products.insert_one(make_document(uri="/data/south.tiff", productname="south-ice", bounds=ANTARCTIC_3031,
+                                            crs="EPSG:3031"))
+    mda = MongoMetadataRepository(products)
+
+    async def found(bbox, srid):
+        return [asset["filename"] for asset in await mda.get_map_assets("south-ice", bbox, *WINDOW, src_srid=srid)]
+
+    assert await found([1_100_000, 1_100_000, 1_200_000, 1_200_000], 3031) == ["/data/south.tiff"]
+    assert await found([40.0, -80.0, 50.0, -70.0], 4326) == ["/data/south.tiff"]
+    assert await found([-50.0, -80.0, -40.0, -70.0], 4326) == []
+    assert await mda.get_latest_time("south-ice") == datetime(2026, 12, 9, 16, 14, 17)
+    scene = await mda.get_scene_at("south-ice", 1_200_000, 1_200_000, *WINDOW, src_srid=3031)
+    assert scene["time"] == datetime(2026, 12, 9, 16, 14, 17)
+
+
+@pytest.mark.asyncio
+async def test_layers_tell_the_projection_their_bounding_box_is_in(products):
+    await products.insert_many([
+        make_document(uri="/data/north.tiff", bounds=(0, 10, 100, 200)),
+        make_document(uri="/data/south.tiff", productname="south-ice", bounds=ANTARCTIC_3031, crs="EPSG:3031"),
+    ])
+    layers = {layer["layer_name"]: layer for layer in await MongoMetadataRepository(products).get_layers()}
+    assert layers["sar-ice-log"]["bbox_crs"] == "EPSG:3575"
+    assert layers["south-ice"]["bbox_crs"] == "EPSG:3031"
+    assert layers["south-ice"]["bbox"] == "BOX(1000000.0 1000000.0, 1400000.0 1400000.0)"
+
+
+@pytest.mark.asyncio
+async def test_a_layer_with_footprints_in_two_projections_uses_that_of_its_newest_scene_and_says_so(products, caplog):
+    await products.insert_many([
+        make_document(uri="/data/old.tiff", bounds=ANTARCTIC_3031, start_time=datetime(2026, 12, 9, 16, 10)),
+        make_document(uri="/data/new.tiff", bounds=ANTARCTIC_3031, crs="EPSG:3031",
+                      start_time=datetime(2026, 12, 9, 16, 20)),
+    ])
+    mda = MongoMetadataRepository(products)
+    with caplog.at_level("WARNING", logger="sat_wms"):
+        for _ in range(3):
+            assets = await mda.get_map_assets("sar-ice-log", list(ANTARCTIC_3031), *WINDOW, src_srid=3031)
+    assert [asset["filename"] for asset in assets] == ["/data/new.tiff"]
+    (layer,) = await mda.get_layers()
+    assert layer["bbox_crs"] == "EPSG:3031"
+    warnings = [message for message in caplog.messages if "sar-ice-log" in message]
+    assert len(warnings) == 1
+    assert "EPSG:3575" in warnings[0]
+    assert "EPSG:3031" in warnings[0]

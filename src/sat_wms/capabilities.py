@@ -1,6 +1,7 @@
 """Get capabilities."""
 
 
+from sat_wms.catalogue import DEFAULT_BBOX_CRS
 from sat_wms.config import config
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import INFO_FORMATS
@@ -28,6 +29,7 @@ async def generate_capabilities(
             "end_str": layer["end_time"].strftime("%Y-%m-%dT%H:%M:%SZ"),
             "end_range_str": ceil_dt(layer["end_time"], interval_min).strftime("%Y-%m-%dT%H:%M:00Z"),
             "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy,
+            "bbox_crs": layer.get("bbox_crs", DEFAULT_BBOX_CRS),
             "time_values": None,
         }
         if stepped:

@@ -99,9 +99,12 @@ server reads these fields and ignores the rest:
 - `productname` is the layer name and `start_time` (a date, in UTC) the granule time.
 - `uri` is opened as a local path when it is a plain path, `file://` or `ssh://host/path` (the form
   pytroll-db records); other schemes such as `s3://` are passed on unchanged.
-- `footprint` is the outline of the data, precomputed in EPSG:3575, the working
-  projection of the server: its bounds as numbers and its shape as WKT. Documents without a
-  footprint, or with one in another projection, are ignored. The
+- `footprint` is the outline of the data, precomputed in the projection its `crs` names: its
+  bounds as numbers and its shape as WKT. The server takes the projection of a layer from its
+  documents, so a layer over the Arctic can have its footprints in EPSG:3575 and one over
+  Antarctica in EPSG:3031. Keep one projection per layer: if a layer has footprints in
+  several, only those in the projection of its newest scene are served, and a warning in the
+  log says so. Documents without a footprint or without `uri` are ignored. The
   [trollflow2-footprint](https://github.com/mraspaud/trollflow2-footprint) plugin adds this block
   to the messages.
 

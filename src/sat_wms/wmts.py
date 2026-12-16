@@ -1,5 +1,6 @@
 """WMTS 1.0.0 request handlers."""
 import asyncio
+import functools
 import hashlib
 import os
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from fastapi import Response
 from rio_tiler.errors import TileOutsideBounds
 
 from sat_wms import timings
-from sat_wms.catalogue import Catalogue
+from sat_wms.catalogue import DEFAULT_BBOX_CRS, Catalogue
 from sat_wms.config import config, get_supported_crs
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import (
@@ -49,8 +50,6 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from rio_tiler.models import ImageData
 
-# Reproject from EPSG:3575 (the working projection of the catalogue) to WGS84 for ows:WGS84BoundingBox.
-_TO_WGS84 = pyproj.Transformer.from_crs("EPSG:3575", "EPSG:4326", always_xy=True)
 
 _TILE_SIZE = 256
 
@@ -86,7 +85,7 @@ async def generate_wmts_capabilities(
     stepped = config.get("timestep_mode") == "stepped"
     layers = []
     for layer in raw_layers:
-        lon_min, lat_min, lon_max, lat_max = _bbox_to_wgs84(layer["bbox"])
+        lon_min, lat_min, lon_max, lat_max = _bbox_to_wgs84(layer["bbox"], layer.get("bbox_crs", DEFAULT_BBOX_CRS))
         entry = {
             "layer_name": layer_name_prefix + layer["layer_name"],
             "start_str": floor_dt(layer["start_time"], interval_min).strftime("%Y-%m-%dT%H:%M:00Z"),
@@ -122,11 +121,16 @@ async def generate_wmts_capabilities(
     )
 
 
-def _bbox_to_wgs84(bbox_str: str) -> tuple[float, float, float, float]:
-    """Reproject a PostGIS BOX string from EPSG:3575 to WGS84 lon/lat."""
+@functools.lru_cache(maxsize=16)
+def _to_wgs84(crs: str) -> pyproj.Transformer:
+    return pyproj.Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+
+
+def _bbox_to_wgs84(bbox_str: str, crs: str) -> tuple[float, float, float, float]:
+    """Reproject a PostGIS BOX string from `crs` to WGS84 lon/lat, for ows:WGS84BoundingBox."""
     minx, miny, maxx, maxy = parse_postgis_box(bbox_str)
-    lon_min, lat_min = _TO_WGS84.transform(minx, miny)
-    lon_max, lat_max = _TO_WGS84.transform(maxx, maxy)
+    lon_min, lat_min = _to_wgs84(crs).transform(minx, miny)
+    lon_max, lat_max = _to_wgs84(crs).transform(maxx, maxy)
     return round(lon_min, 4), round(lat_min, 4), round(lon_max, 4), round(lat_max, 4)
 
 

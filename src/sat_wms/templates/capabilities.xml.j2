@@ -36,7 +36,7 @@
                 <CRS>{{ crs }}</CRS>
                 {%- endfor %}
                 {# Snapped BBOX logic handled in Python #}
-                <BoundingBox CRS="EPSG:3575" 
+                <BoundingBox CRS="{{ layer.bbox_crs }}" 
                     minx="{{ layer.minx }}" miny="{{ layer.miny }}" 
                     maxx="{{ layer.maxx }}" maxy="{{ layer.maxy }}" />
                 {% if layer.time_values %}
