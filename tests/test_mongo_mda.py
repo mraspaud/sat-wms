@@ -271,3 +271,72 @@ async def test_map_assets_are_empty_for_a_box_that_is_not_finite(products, bbox)
     await products.insert_one(make_document())
     mda = MongoMetadataRepository(products)
     assert await mda.get_map_assets("sar-ice-log", bbox, datetime(2026, 12, 1), datetime(2026, 12, 31)) == []
+
+
+WHOLE_DAY = (datetime(2026, 12, 9, 0, 0), datetime(2026, 12, 10, 0, 0))
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_is_the_newest_one_covering_it(products):
+    await products.insert_many([
+        make_document(uri="/data/old.tiff", start_time=datetime(2026, 12, 9, 10, 0)),
+        make_document(uri="/data/new.tiff", start_time=datetime(2026, 12, 9, 16, 0)),
+        make_document(uri="/data/newest_elsewhere.tiff", start_time=datetime(2026, 12, 9, 18, 0),
+                      bounds=(500_000.0, 0.0, 600_000.0, 100_000.0)),
+    ])
+    mda = MongoMetadataRepository(products)
+    scene = await mda.get_scene_at("sar-ice-log", 50_000.0, 50_000.0, *WHOLE_DAY)
+    assert scene["time"] == datetime(2026, 12, 9, 16, 0)
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_tells_the_platform_and_mode(products):
+    document = make_document()
+    document["instrument_mode"] = "ScanSAR Wide"
+    await products.insert_one(document)
+    mda = MongoMetadataRepository(products)
+    scene = await mda.get_scene_at("sar-ice-log", 50_000.0, 50_000.0, *WHOLE_DAY)
+    assert scene["platform_name"] == "RS02"
+    assert scene["instrument_mode"] == "ScanSAR Wide"
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_is_none_where_no_scene_has_data(products):
+    await products.insert_one(make_document())
+    mda = MongoMetadataRepository(products)
+    assert await mda.get_scene_at("sar-ice-log", 900_000.0, 50_000.0, *WHOLE_DAY) is None
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_uses_the_footprint_outline_and_not_its_bounding_box(products):
+    triangle = "POLYGON((0 0, 100000 0, 0 100000, 0 0))"
+    await products.insert_one(make_document(geometry=triangle))
+    mda = MongoMetadataRepository(products)
+    assert await mda.get_scene_at("sar-ice-log", 90_000.0, 90_000.0, *WHOLE_DAY) is None
+    assert await mda.get_scene_at("sar-ice-log", 10_000.0, 10_000.0, *WHOLE_DAY) is not None
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_respects_the_time_window_and_the_layer(products):
+    await products.insert_many([
+        make_document(uri="/data/early.tiff", start_time=datetime(2026, 12, 8, 10, 0)),
+        make_document(uri="/data/other.tiff", start_time=datetime(2026, 12, 9, 10, 0), productname="other"),
+    ])
+    mda = MongoMetadataRepository(products)
+    assert await mda.get_scene_at("sar-ice-log", 50_000.0, 50_000.0, *WHOLE_DAY) is None
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_given_in_another_crs(products):
+    await products.insert_one(make_document(bounds=(-100_000.0, -2_100_000.0, 100_000.0, -1_900_000.0)))
+    mda = MongoMetadataRepository(products)
+    # 10 E, 72 N is about (0, -2 000 000) in EPSG:3575.
+    assert await mda.get_scene_at("sar-ice-log", 10.0, 72.0, *WHOLE_DAY, src_srid=4326) is not None
+    assert await mda.get_scene_at("sar-ice-log", 60.0, 72.0, *WHOLE_DAY, src_srid=4326) is None
+
+
+@pytest.mark.asyncio
+async def test_scene_at_a_point_that_cannot_be_projected_is_none(products):
+    await products.insert_one(make_document())
+    mda = MongoMetadataRepository(products)
+    assert await mda.get_scene_at("sar-ice-log", float("nan"), 0.0, *WHOLE_DAY) is None

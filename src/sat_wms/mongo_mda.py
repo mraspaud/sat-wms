@@ -101,6 +101,36 @@ class MongoMetadataRepository:
             assets.append({"filename": uri_to_filename(document["uri"]), "bbox": bbox, "bbox_srid": src_srid})
         return assets
 
+    async def get_scene_at(self, layer_name, x, y, start_dt, end_dt, src_srid=3575):
+        """Describe the newest scene of the time window whose footprint covers the point, or None.
+
+        This is the scene a map of that window shows at the point, as far as the footprints tell.
+        """
+        request_crs = f"EPSG:{src_srid}"
+        if request_crs != self._footprint_crs:
+            x, y = _transformer(request_crs, self._footprint_crs).transform(x, y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        query = {
+            "productname": layer_name,
+            "start_time": {"$gte": start_dt, "$lte": end_dt},
+            "footprint.crs": self._footprint_crs,
+            "footprint.minx": {"$lte": x}, "footprint.maxx": {"$gte": x},
+            "footprint.miny": {"$lte": y}, "footprint.maxy": {"$gte": y},
+        }
+        projection = {"start_time": True, "footprint.geometry": True, **dict.fromkeys(_SCENE_FIELDS, True)}
+        point = shapely.Point(x, y)
+        async for document in self._collection.find(query, projection=projection, sort=[("start_time", -1)]):
+            if shapely.from_wkt(document["footprint"]["geometry"]).intersects(point):
+                scene = {"time": document["start_time"]}
+                scene.update({field: document[field] for field in _SCENE_FIELDS if document.get(field) is not None})
+                return scene
+        return None
+
+
+# What is told about a scene, besides its time, when the recorded message has it.
+_SCENE_FIELDS = ("platform_name", "instrument_mode")
+
 
 # Upper bound on how finely the edges of a requested box are densified before reprojection.
 _MAX_SEGMENTS_PER_EDGE = 256
