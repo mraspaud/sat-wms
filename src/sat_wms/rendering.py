@@ -129,6 +129,11 @@ class RenderOptions:
 DEFAULT_RENDER_OPTIONS = RenderOptions()
 
 
+# The formats a GetFeatureInfo answer can be asked in, the first one being the default, and the
+# extension that stands for each in the REST address of a tile's feature info.
+INFO_EXTENSIONS = {"json": "application/json", "html": "text/html", "txt": "text/plain"}
+INFO_FORMATS = tuple(INFO_EXTENSIONS.values())
+
 def format_from_params(params: dict) -> str:
     """Resolve the requested image FORMAT to an internal format name, defaulting to PNG."""
     return TILE_FORMATS.get((params.get("FORMAT") or "").lower(), "PNG")

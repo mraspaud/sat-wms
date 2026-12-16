@@ -11,14 +11,10 @@ import morecantile
 from fastapi import Response
 
 from sat_wms.getmap import WmsRequestError, _parse_params
+from sat_wms.rendering import INFO_EXTENSIONS, INFO_FORMATS  # noqa: F401 - INFO_EXTENSIONS is used by the app
 from sat_wms.time_utils import parse_time_window
 from sat_wms.wmts import TileCoord, _ows_exception, _validate_tile
 from sat_wms.xml_templates import TEMPLATES
-
-INFO_FORMATS = ("application/json", "text/html", "text/plain")
-
-# The extension that stands for each format in the REST address of a tile's feature info.
-INFO_EXTENSIONS = {"json": "application/json", "html": "text/html", "txt": "text/plain"}
 
 # The answer changes when a newer scene arrives over the point.
 _CACHE_CONTROL = "public, max-age=60"

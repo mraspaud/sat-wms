@@ -3,6 +3,7 @@
 
 from sat_wms.config import config
 from sat_wms.postgis_utils import parse_postgis_box
+from sat_wms.rendering import INFO_FORMATS
 from sat_wms.time_utils import _to_iso_duration, ceil_dt, compute_snapshot_times, floor_dt, parse_duration
 from sat_wms.xml_templates import TEMPLATES
 
@@ -44,6 +45,7 @@ async def generate_capabilities(
             "supported_crs": supported_crs or ["EPSG:3575", "EPSG:3857"],
             "interval_iso": _to_iso_duration(interval_min),
             "map_formats": ["image/webp"] if force_webp else ["image/png", "image/webp"],
+            "info_formats": INFO_FORMATS,
         },
         media_type="text/xml",
     )

@@ -16,6 +16,7 @@ from sat_wms.config import config, get_supported_crs
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
+    INFO_EXTENSIONS,
     MEDIA_TYPES,
     READ_POOL,
     RenderOptions,
@@ -113,6 +114,7 @@ async def generate_wmts_capabilities(
             "layers": layers,
             "tms_entries": tms_entries,
             "tile_formats": tile_formats,
+            "info_extensions": INFO_EXTENSIONS,
             "interval_iso": _to_iso_duration(interval_min),
         },
         media_type="text/xml",

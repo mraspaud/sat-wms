@@ -15,6 +15,9 @@
     <ows:Operation name="GetTile">
       <ows:DCP><ows:HTTP><ows:Get xlink:href="{{ online_resource }}wmts/"/></ows:HTTP></ows:DCP>
     </ows:Operation>
+    <ows:Operation name="GetFeatureInfo">
+      <ows:DCP><ows:HTTP><ows:Get xlink:href="{{ online_resource }}wmts/"/></ows:HTTP></ows:DCP>
+    </ows:Operation>
   </ows:OperationsMetadata>
   <Contents>
     {%- for layer in layers %}
@@ -28,6 +31,9 @@
       <Style isDefault="true"><ows:Identifier>default</ows:Identifier></Style>
       {%- for fmt in tile_formats %}
       <Format>{{ fmt }}</Format>
+      {%- endfor %}
+      {%- for fmt in info_extensions.values() %}
+      <InfoFormat>{{ fmt }}</InfoFormat>
       {%- endfor %}
       <Dimension>
         <ows:Identifier>time</ows:Identifier>
@@ -46,6 +52,10 @@
       {%- endfor %}
       <ResourceURL format="{{ tile_formats[0] }}" resourceType="tile"
           template="{{ online_resource }}wmts/{{ layer.layer_name }}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}"/>
+      {%- for extension, fmt in info_extensions.items() %}
+      <ResourceURL format="{{ fmt }}" resourceType="FeatureInfo"
+          template="{{ online_resource }}wmts/{{ layer.layer_name }}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}/{J}/{I}.{{ extension }}"/>
+      {%- endfor %}
     </Layer>
     {%- endfor %}
     {%- for tms in tms_entries %}
