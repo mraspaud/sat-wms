@@ -318,14 +318,13 @@ async def test_generate_tile_serves_from_disk_cache(tmp_path):
 
 @pytest.mark.asyncio
 async def test_generate_tile_writes_rendered_tile_to_cache(tmp_path, synth_mda):
-    """After rendering, generate_tile stores the result in the disk cache keyed by files_key."""
-    import hashlib
+    """After rendering, generate_tile stores the result in the disk cache and serves it from there."""
     from datetime import timedelta
+    from unittest.mock import patch
 
     from sat_wms.config import config
-    from sat_wms.tile_cache import TileCache
     from sat_wms.tms_registry import build_registry
-    from sat_wms.wmts import generate_tile
+    from sat_wms.wmts import _read_tile, generate_tile
 
     build_registry(["EPSG:3575"])
 
@@ -339,17 +338,20 @@ async def test_generate_tile_writes_rendered_tile_to_cache(tmp_path, synth_mda):
             fmt="PNG",
         )
 
-    assert resp.status_code == 200
-    assets = await synth_mda.get_map_assets()
-    import os
-    parts = []
-    for a in assets:
-        st = os.stat(a["filename"])
-        parts.append(f"{a['filename']}|{st.st_mtime_ns}|{st.st_size}")
-    files_key = hashlib.sha1("||".join(sorted(parts)).encode()).hexdigest()[:16]  # noqa: S324
-    cache = TileCache(cache_dir=str(tmp_path))
-    cached = cache.get("true_color_day", "NorthPolarLAEAEurope", 3, 4, 3, files_key, "png")
-    assert cached == resp.body
+        assert resp.status_code == 200
+        _read_tile.cache_clear()
+        with patch("sat_wms.wmts._read_tile", side_effect=AssertionError("the tile was rendered again")):
+            again = await generate_tile(
+                synth_mda,
+                "true_color_day",
+                TileCoord("NorthPolarLAEAEurope", 3, 4, 3),
+                duration=timedelta(hours=6),
+                time_str="2026-03-24T06:00:00Z",
+                fmt="PNG",
+            )
+
+    assert any(tmp_path.rglob("*.png"))
+    assert again.body == resp.body
 
 
 def test_read_tile_uses_bilinear_resampling():

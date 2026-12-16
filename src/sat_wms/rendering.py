@@ -309,8 +309,9 @@ async def encode_image(image_data: ImageData, fmt: str) -> bytes:
         return await loop.run_in_executor(None, functools.partial(image_data.render, **render_kwargs))
 
 
+@functools.lru_cache(maxsize=32)
 def empty_image(width: int, height: int, img_format: str) -> bytes:
-    """Return a fully transparent image in the requested format."""
+    """Return a fully transparent image in the requested format; it is made once and kept."""
     if img_format == "PNG":
         return _empty_png(width, height)
     mask = np.ones((1, height, width), dtype=bool)

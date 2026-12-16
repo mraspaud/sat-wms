@@ -278,6 +278,7 @@ async def _dispatch_get_tile(
         options=RenderOptions.from_config(),
         range_header=request.headers.get("range"),
         client_gone=request.is_disconnected,
+        if_none_match=request.headers.get("if-none-match"),
     )
 
 

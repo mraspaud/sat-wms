@@ -64,7 +64,7 @@ def renders(monkeypatch):
     monkeypatch.setattr(gm, "_read_one", read)
     monkeypatch.setattr(gm, "_read_one_uncached", read)
     monkeypatch.setattr(wmts, "_read_tile", read_tile)
-    monkeypatch.setattr(wmts, "_validate_assets_and_compute_key", lambda assets: (assets, "key"))
+    monkeypatch.setattr(wmts, "_validate_assets_and_compute_key", lambda assets: (assets, ["key"] * (len(assets) + 1)))
     return state
 
 

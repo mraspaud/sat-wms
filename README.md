@@ -329,14 +329,19 @@ export SAT_WMS_TILE_CACHE_DIR=/var/cache/sat-wms
 export SAT_WMS_TILE_CACHE_TTL_DAYS=7
 ```
 
-Cache layout: `{cache_dir}/{layer}/{tms_id}/{z}/{y}/{x}_{time_bucket}.{ext}`.
+Cache layout: `{cache_dir}/{layer}/{tms_id}/{z}/{y}/{x}_{key}.{ext}`.
 
-In **`interval` mode** (default), `time_bucket = floor(request_time, granule_interval)`.  
-In **`stepped` mode**, `time_bucket = exact_request_time` — tiles are keyed to the discrete times advertised in GetCapabilities.
+The key is a hash of the scenes the tile was drawn from (file name, modification time and size), not of the time or the time window asked for:
 
-The latest time-bucket is automatically re-rendered after one `granule_interval` so that fresh data is picked up as new granules arrive; all other tiles are held for `tile_cache_ttl_days` days.
+- A tile **without gaps** is stored under the scenes that were read to fill it, the newest ones over it. It stays valid while those are the newest scenes over the tile: older scenes hidden under them can leave or enter the time window, and other windows (`12h`, `96h`, ...) and time steps showing the same scenes on top share the tile.
+- A tile **with gaps** is stored under all the scenes over it, and is drawn again as soon as that list changes.
+- A new scene over a tile, or a scene file that is rewritten, always gives a new key, so a stale tile is never served.
 
-In `stepped` mode, when the "latest" time advances (a new granule has been ingested), only tiles that overlap newly-added or newly-removed data are re-rendered.  All other tiles are **hard-linked** to the new time-bucket key (no re-render, no data duplication).  A `_latest.txt` file in `{cache_dir}/{layer}/{tms_id}/` tracks the previous "latest" bucket for this optimisation.
+The catalogue is asked for the scenes on every request (a few milliseconds), which is what makes this safe when data arrives late. Tiles not asked for during `tile_cache_ttl_days` days are removed.
+
+### Browser cache
+
+Each tile carries an `ETag` made of the same key. When the `Cache-Control` lifetime of a tile has passed (60 s for the latest time), the browser asks again with `If-None-Match` and gets a `304 Not Modified` without the image if the tile is still the same. Tiles over areas without any scene are answered from a transparent tile that is made once.
 
 Disk usage is roughly `(tiles per session) × (tile size)`.  For SAR at z=5 over a 48 h window, expect ~1–3 MB per tile.
 
