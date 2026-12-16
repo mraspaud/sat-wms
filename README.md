@@ -203,6 +203,7 @@ All settings are read from environment variables at startup with the prefix `SAT
 | `SAT_WMS_WMTS_MAX_ZOOM` | `9` | Maximum zoom level advertised and served by WMTS |
 | `SAT_WMS_TILE_CACHE_ENTRIES` | `128` | Number of COG tile reads to keep in memory (~1 MB each, so `1024` ≈ 1 GB) |
 | `SAT_WMS_LOG_LEVEL` | `info` | Level of the server's own log (see [Request log](#request-log)) |
+| `SAT_WMS_TILE_READ_BATCH_SIZE` | `4` | Scenes a WMTS tile reads at a time, newest first; reading stops once the tile has no gaps |
 | `SAT_WMS_TILE_CACHE_DIR` | *(disabled)* | Directory for the **disk tile cache** (see [Disk tile cache](#disk-tile-cache)). Leave empty to disable. |
 | `SAT_WMS_TILE_CACHE_TTL_DAYS` | `7` | Disk cache TTL in days — tiles older than this are evicted on next access |
 | `SAT_WMS_TIMESTEP_MODE` | `interval` | `interval` = fixed-width time buckets (VIIRS-style); `stepped` = discrete "latest + N historical snapshots" (SAR-style) |

@@ -272,13 +272,6 @@ async def test_generate_tile_cache_control_short_ttl_for_latest():
 # ---------------------------------------------------------------------------
 
 
-def test_composite_tiles_batch_size_is_large_enough_for_sar():
-    """_BATCH_SIZE must be >= 32 to minimise sequential round-trips for large SAR windows."""
-    from sat_wms.wmts import _BATCH_SIZE
-
-    assert _BATCH_SIZE >= 32
-
-
 @pytest.mark.asyncio
 async def test_generate_tile_serves_from_disk_cache(tmp_path):
     """generate_tile returns cached bytes when the DB-derived files_key matches a disk cache entry."""

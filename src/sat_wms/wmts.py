@@ -48,9 +48,6 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from rio_tiler.models import ImageData
 
-_BATCH_SIZE = 32
-
-
 # Reproject from EPSG:3575 (storage CRS) to WGS84 for ows:WGS84BoundingBox.
 _TO_WGS84 = pyproj.Transformer.from_crs("EPSG:3575", "EPSG:4326", always_xy=True)
 
@@ -307,12 +304,17 @@ async def _render_tile_image(filepaths: list[str], tile: TileCoord, fmt: str) ->
 
 
 async def _composite_tiles(filepaths: list[str], tile: TileCoord) -> "ImageData | None":
-    """Read and composite tiles from filepaths, returning None if all are out-of-bounds."""
+    """Read and composite tiles from filepaths, returning None if all are out-of-bounds.
+
+    The files, newest first, are read `tile_read_batch_size` at a time, and reading stops once the
+    tile has no gaps left: in a mosaic of several days most tiles are filled by the newest scenes.
+    """
     images = []
     gaps = None
+    batch_size = max(1, int(config.get("tile_read_batch_size")))
 
-    for start in range(0, len(filepaths), _BATCH_SIZE):
-        batch = filepaths[start:start + _BATCH_SIZE]
+    for start in range(0, len(filepaths), batch_size):
+        batch = filepaths[start:start + batch_size]
         aws = [_read_tile(fp, tile.tms_id, tile.x, tile.y, tile.z) for fp in batch]
         with timings.stage("read"):
             batch_images = await asyncio.gather(*aws)
