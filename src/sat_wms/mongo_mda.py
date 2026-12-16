@@ -19,17 +19,17 @@ The footprints of a layer are expected to be precomputed in one projection, name
 projections, that of its newest scene is used, the others are left out, and a warning says so.
 Documents without ``uri`` or footprint are ignored.
 """
-import logging
 import math
 import time
-from functools import lru_cache
 from urllib.parse import urlparse
 
 import shapely
-from pyproj import CRS, Transformer
+from pyproj import CRS
 from shapely.geometry import box
 
-logger = logging.getLogger(__name__)
+from sat_wms.catalogue import LayerProjections
+from sat_wms.projections import bounds_in
+from sat_wms.projections import transformer as _transformer
 
 # How long, in seconds, the projection found for a layer is relied on before it is looked up again.
 _PROJECTION_KEPT_FOR = 300.0
@@ -42,7 +42,7 @@ class MongoMetadataRepository:
         """Initialise with a pymongo AsyncCollection."""
         self._collection = collection
         self._projections = {}
-        self._mixed = {}
+        self._layer_projections = LayerProjections()
 
     async def _projection_of(self, layer_name):
         """Return the projection the footprints of a layer are in, None for a layer without footprints.
@@ -63,16 +63,9 @@ class MongoMetadataRepository:
                 newest_in[crs] = newest["start_time"]
         found = sorted(newest_in)
         projection = max(found, key=newest_in.get) if found else None
-        self._remember(layer_name, found, projection)
-        return projection
-
-    def _remember(self, layer_name, found, projection):
-        """Keep the projection of a layer for a while, and warn (once) when it has footprints in several."""
         self._projections[layer_name] = (time.monotonic() + _PROJECTION_KEPT_FOR, projection)
-        if len(found) > 1 and self._mixed.get(layer_name) != (found, projection):
-            logger.warning("Layer %s has footprints in several projections (%s): only those in %s, "
-                           "the projection of its newest scene, are served.", layer_name, ", ".join(found), projection)
-        self._mixed[layer_name] = (found, projection)
+        self._layer_projections.report(layer_name, found, projection)
+        return projection
 
     @staticmethod
     def _files(projection=None, layer_name=None, start_dt=None, end_dt=None):
@@ -102,22 +95,16 @@ class MongoMetadataRepository:
                 "maxy": {"$max": "$footprint.maxy"},
             }},
         ]
-        by_layer = {}
-        async for group in await self._collection.aggregate(pipeline):
-            by_layer.setdefault(group["_id"]["name"], []).append(group)
-        layers = []
-        for name, groups in by_layer.items():
-            newest = max(groups, key=lambda group: group["end_time"])
-            projection = newest["_id"]["crs"]
-            self._remember(name, sorted(group["_id"]["crs"] for group in groups), projection)
-            layers.append({
-                "layer_name": name,
-                "start_time": newest["start_time"],
-                "end_time": newest["end_time"],
-                "bbox": "BOX({} {}, {} {})".format(*(float(newest[key]) for key in ("minx", "miny", "maxx", "maxy"))),
-                "bbox_crs": projection,
-            })
-        return layers
+        return self._layer_projections.summarise([
+            {
+                "layer_name": group["_id"]["name"],
+                "start_time": group["start_time"],
+                "end_time": group["end_time"],
+                "bbox": "BOX({} {}, {} {})".format(*(float(group[key]) for key in ("minx", "miny", "maxx", "maxy"))),
+                "bbox_crs": group["_id"]["crs"],
+            }
+            async for group in await self._collection.aggregate(pipeline)
+        ])
 
     async def get_latest_time(self, layer_name):
         """Return the timestamp of the most recent granule for a layer, or None."""
@@ -153,7 +140,7 @@ class MongoMetadataRepository:
             footprint = shapely.from_wkt(document["footprint"]["geometry"])
             if requested is not None and not requested.intersects(footprint):
                 continue
-            bbox = _bounds_in(footprint, projection, request_crs)
+            bbox = bounds_in(footprint, projection, request_crs)
             if bbox is None:
                 continue
             assets.append({"filename": uri_to_filename(document["uri"]), "bbox": bbox, "bbox_srid": src_srid})
@@ -206,11 +193,6 @@ def uri_to_filename(uri):
     return uri
 
 
-@lru_cache(maxsize=64)
-def _transformer(src_crs, dst_crs):
-    return Transformer.from_crs(src_crs, dst_crs, always_xy=True)
-
-
 def _reproject_box(bbox, src_crs, dst_crs):
     """Reproject a bounding box to a polygon in another CRS, or None if it has no sensible outline there.
 
@@ -232,16 +214,3 @@ def _reproject_box(bbox, src_crs, dst_crs):
         return None
     reprojected = shapely.make_valid(shapely.Polygon(list(zip(xs, ys, strict=True))))
     return None if reprojected.is_empty else reprojected
-
-
-def _bounds_in(geometry, src_crs, dst_crs):
-    """Bounds (minx, miny, maxx, maxy) of the vertices of a geometry in another CRS, None if not computable."""
-    coords = shapely.get_coordinates(geometry)
-    xs, ys = coords[:, 0], coords[:, 1]
-    if src_crs != dst_crs:
-        xs, ys = _transformer(src_crs, dst_crs).transform(xs, ys)
-    points = [(x, y) for x, y in zip(xs, ys, strict=True) if math.isfinite(x) and math.isfinite(y)]
-    if not points:
-        return None
-    xs, ys = zip(*points, strict=True)
-    return float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))

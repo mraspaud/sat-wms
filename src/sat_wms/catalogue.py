@@ -1,6 +1,9 @@
 """What the server asks of a catalogue of scenes, whichever database it is kept in."""
+import logging
 from datetime import datetime
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 # The projection the bounding box of a layer is in when its catalogue does not name one.
 DEFAULT_BBOX_CRS = "EPSG:3575"
@@ -36,3 +39,39 @@ class Catalogue(Protocol):
         The point is given in EPSG:`src_srid`. The description has the ``time`` of the scene
         and, where the backend records them, its ``platform_name`` and ``instrument_mode``.
         """
+
+
+class LayerProjections:
+    """Settles which projection a layer is served from when its footprints are in several.
+
+    A layer is expected to keep its footprints in one projection. When it has them in several,
+    those in the projection of its newest scene are served, and a warning says so, once for
+    each layer and set of projections.
+    """
+
+    def __init__(self):
+        """Start with nothing reported."""
+        self._reported = {}
+
+    def report(self, layer_name: str, found: list[str], used: str | None) -> None:
+        """Warn that the layer has footprints in the projections `found`, if several and not said before."""
+        found = sorted(found)
+        if len(found) > 1 and self._reported.get(layer_name) != (found, used):
+            logger.warning("Layer %s has footprints in several projections (%s): only those in %s, "
+                           "the projection of its newest scene, are served.", layer_name, ", ".join(found), used)
+        self._reported[layer_name] = (found, used)
+
+    def summarise(self, groups: list[dict]) -> list[dict]:
+        """Turn summaries per layer and projection into one per layer, that of the projection of its newest scene.
+
+        Each group has ``layer_name``, ``start_time``, ``end_time``, ``bbox`` and ``bbox_crs``.
+        """
+        by_layer = {}
+        for group in groups:
+            by_layer.setdefault(group["layer_name"], []).append(group)
+        layers = []
+        for name, layer_groups in by_layer.items():
+            newest = max(layer_groups, key=lambda group: group["end_time"])
+            self.report(name, [group["bbox_crs"] for group in layer_groups], newest["bbox_crs"])
+            layers.append(newest)
+        return layers

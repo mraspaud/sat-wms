@@ -38,6 +38,10 @@ CREATE TABLE public.products_viirs (
 );
 ```
 
+The footprints of a layer are compared in the projection (SRID) they are stored in. Keep one
+projection per layer: if a layer has footprints in several, only those in the projection of its
+newest granule are served, and a warning in the log says so.
+
 ## Running
 
 ### Without a database — CSV mode
@@ -301,7 +305,7 @@ address) is separate; turn it off with `--no-access-log` to avoid two lines per 
 
 ## Testing
 
-The test suite uses a CSV-backed stub repository so no database is required. The MongoDB tests need a real server: they start a `mongod` found on the `PATH`, or use the one at `SAT_WMS_TEST_MONGODB_URL`, and are skipped when neither is available.
+The test suite uses a CSV-backed stub repository so no database is required. The MongoDB tests need a real server: they start a `mongod` found on the `PATH`, or use the one at `SAT_WMS_TEST_MONGODB_URL`, and are skipped when neither is available. The tests of the PostGIS queries in other projections run against the database at `SAT_WMS_TEST_POSTGIS_URL` (a PostgreSQL database where the PostGIS extension can be created), and are skipped without it.
 
 ```bash
 # Run all tests

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import shapely
 
 from sat_wms.pg_mda import PooledMetadataRepository
 
@@ -33,7 +34,7 @@ def _make_pool(fetchall_return):
 
 @pytest.mark.asyncio
 async def test_get_map_assets_passes_src_srid_to_query():
-    """The SQL params dict must include src_srid so the named placeholder resolves."""
+    """The SQL params dict must include the SRID of the request so the named placeholder resolves."""
     pool, cur = _make_pool([])
     mda = PooledMetadataRepository(pool)
     await mda.get_map_assets(
@@ -44,15 +45,14 @@ async def test_get_map_assets_passes_src_srid_to_query():
         src_srid=32661,
     )
     _sql, params = cur.execute.call_args.args
-    assert "src_srid" in params
-    assert params["src_srid"] == 32661
+    assert params["srid"] == 32661
 
 
 @pytest.mark.asyncio
 async def test_get_map_assets_returns_dicts_with_expected_keys():
     """Each returned asset has filename, bbox (4-tuple of float), and bbox_srid (int)."""
     fake_rows = [
-        {"filename": "/data/foo.tif", "granule_bbox": "BOX(0 1, 2 3)", "bbox_srid": 32661},
+        {"filename": "/data/foo.tif", "footprint": shapely.box(0, 1, 2, 3).wkb, "srid": 32661},
     ]
     pool, _cur = _make_pool(fake_rows)
     mda = PooledMetadataRepository(pool)

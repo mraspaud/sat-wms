@@ -115,3 +115,43 @@ async def products(mongodb_url):
             yield collection
         finally:
             await collection.drop()
+
+
+# PostGIS fixtures.
+# The tests need a PostgreSQL server with the PostGIS extension: point
+# ``SAT_WMS_TEST_POSTGIS_URL`` at a database of one. They are skipped otherwise.
+
+
+@pytest_asyncio.fixture
+async def granules():
+    """Fill an empty PostGIS table of granules, the one the server reads, dropped after the test.
+
+    The fixture is a function adding a granule: ``await granules(name, time, filename, box, srid)``.
+    """
+    url = os.environ.get("SAT_WMS_TEST_POSTGIS_URL")
+    if not url:
+        pytest.skip("No PostGIS available: set SAT_WMS_TEST_POSTGIS_URL")
+    from psycopg_pool import AsyncConnectionPool
+
+    from sat_wms.config import config
+
+    table = f"public.granules_{uuid.uuid4().hex}"
+    async with AsyncConnectionPool(url, min_size=1, max_size=2) as pool:
+        async with pool.connection() as conn:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS postgis")
+            await conn.execute(f"CREATE TABLE {table} (product_name text, time timestamp, filename text, "
+                               "geom geometry)")
+
+        async def add(product_name, time, filename, box, srid):
+            async with pool.connection() as conn:
+                await conn.execute(
+                    f"INSERT INTO {table} VALUES (%s, %s, %s, ST_SetSRID(ST_MakeEnvelope(%s, %s, %s, %s), %s))",  # noqa: S608
+                    (product_name, time, filename, *box, srid))
+
+        add.pool = pool
+        try:
+            with config.set(products_table_name=table):
+                yield add
+        finally:
+            async with pool.connection() as conn:
+                await conn.execute(f"DROP TABLE {table}")

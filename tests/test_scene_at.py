@@ -53,8 +53,7 @@ async def test_csv_scene_at_a_point_given_in_another_crs():
 
 @pytest.mark.asyncio
 async def test_postgis_scene_at_a_point_asks_for_the_newest_scene_covering_it():
-    pool, cur = _make_pool([])
-    cur.fetchone.return_value = {"time": datetime(2026, 12, 9, 16)}
+    pool, cur = _make_pool([{"time": datetime(2026, 12, 9, 16)}])
     mda = PooledMetadataRepository(pool)
     scene = await mda.get_scene_at("sar-ice", 10.0, 72.0, *WHOLE_DAY, src_srid=4326)
     assert scene == {"time": datetime(2026, 12, 9, 16)}
