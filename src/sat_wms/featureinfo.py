@@ -10,6 +10,7 @@ from datetime import timedelta, timezone
 import morecantile
 from fastapi import Response
 
+from sat_wms import timings
 from sat_wms.getmap import WmsRequestError, _parse_params
 from sat_wms.rendering import INFO_EXTENSIONS, INFO_FORMATS  # noqa: F401 - INFO_EXTENSIONS is used by the app
 from sat_wms.time_utils import parse_time_window
@@ -81,7 +82,8 @@ async def generate_tile_feature_info(
 async def _describe_scene(mda, layer_name, point, srid, window, info_format, layer_title) -> Response:
     """Ask the catalogue for the scene shown at `point` and describe it in `info_format`."""
     x, y = point
-    scene = await mda.get_scene_at(layer_name, x, y, *window, src_srid=srid)
+    with timings.stage("catalogue"):
+        scene = await mda.get_scene_at(layer_name, x, y, *window, src_srid=srid)
     properties = _properties(layer_title or layer_name, scene)
     return Response(content=_RENDERERS[info_format](properties, x, y), media_type=info_format,
                     headers={"Cache-Control": _CACHE_CONTROL})

@@ -12,6 +12,7 @@ from async_lru import alru_cache
 from fastapi import Response
 from rio_tiler.errors import TileOutsideBounds
 
+from sat_wms import timings
 from sat_wms.config import config, get_supported_crs
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import (
@@ -198,7 +199,10 @@ async def generate_tile(
     headers, assets, files_key = await _resolve_assets(
         mda, layer, bbox_list, tms.crs.to_epsg(), start_dt, end_dt, options.interval_min,
     )
+    timings.note("scenes", len(assets))
     cached = tile_cache.get(layer, tile.tms_id, tile.z, tile.y, tile.x, files_key, ext)
+    if config.get("tile_cache_dir"):
+        timings.note("cache", "miss" if cached is None else "hit")
 
     if is_range_probe(range_header):
         return range_probe_response(cached is not None or bool(assets), media_type, headers)
@@ -257,10 +261,11 @@ async def _resolve_assets(
     The caller uses ``files_key`` to look the tile up in the disk cache.
     """
     stepped = config.get("timestep_mode") == "stepped"
-    latest, assets = await asyncio.gather(
-        mda.get_latest_time(layer),
-        mda.get_map_assets(layer, bbox_list, start_dt, end_dt, src_srid=src_srid),
-    )
+    with timings.stage("catalogue"):
+        latest, assets = await asyncio.gather(
+            mda.get_latest_time(layer),
+            mda.get_map_assets(layer, bbox_list, start_dt, end_dt, src_srid=src_srid),
+        )
     headers = {"Cache-Control": cache_control(latest, end_dt, interval_min, stepped=stepped)}
     assets, files_key = _validate_assets_and_compute_key(allowed_assets(assets))
     return headers, assets, files_key
@@ -309,7 +314,9 @@ async def _composite_tiles(filepaths: list[str], tile: TileCoord) -> "ImageData 
     for start in range(0, len(filepaths), _BATCH_SIZE):
         batch = filepaths[start:start + _BATCH_SIZE]
         aws = [_read_tile(fp, tile.tms_id, tile.x, tile.y, tile.z) for fp in batch]
-        batch_images = await asyncio.gather(*aws)
+        with timings.stage("read"):
+            batch_images = await asyncio.gather(*aws)
+        timings.note("read_scenes", start + len(batch))
         for img in batch_images:
             images.append(img)
             if img is not None:
@@ -319,7 +326,8 @@ async def _composite_tiles(filepaths: list[str], tile: TileCoord) -> "ImageData 
         if gaps is not None and not np.any(gaps):
             break
 
-    return composite_images(images)
+    with timings.stage("composite"):
+        return composite_images(images)
 
 
 @alru_cache(maxsize=config.get("tile_cache_entries"), ttl=300)

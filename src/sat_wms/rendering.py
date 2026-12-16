@@ -15,6 +15,7 @@ import numpy as np
 from fastapi import Response
 from rio_tiler.models import ImageData
 
+from sat_wms import timings
 from sat_wms.config import config, get_data_roots
 from sat_wms.time_utils import floor_dt, parse_interval_min
 
@@ -88,7 +89,8 @@ async def render_slot(client_gone=None):
         raise ServerBusyError
     _waiting += 1
     try:
-        await RENDER_SEM.acquire()
+        with timings.stage("wait"):
+            await RENDER_SEM.acquire()
     finally:
         _waiting -= 1
     try:
@@ -235,7 +237,8 @@ async def encode_image(image_data: ImageData, fmt: str) -> bytes:
     """
     render_kwargs = {"img_format": fmt} if fmt != "PNG" else {"img_format": "PNG", "zlevel": 1}
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, functools.partial(image_data.render, **render_kwargs))
+    with timings.stage("encode"):
+        return await loop.run_in_executor(None, functools.partial(image_data.render, **render_kwargs))
 
 
 def empty_image(width: int, height: int, img_format: str) -> bytes:

@@ -7,6 +7,7 @@ from datetime import timedelta
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
+from sat_wms import timings
 from sat_wms.capabilities import generate_capabilities
 from sat_wms.config import config, get_allowed_durations, get_cors_allow_origins, get_supported_crs
 from sat_wms.local_mda import make_mda
@@ -68,6 +69,7 @@ class AccessLogMiddleware:
             return
         t0 = time.perf_counter()
         status = 500
+        record = timings.start()
 
         async def send_and_note_status(message):
             nonlocal status
@@ -79,7 +81,9 @@ class AccessLogMiddleware:
             await self.app(scope, receive, send_and_note_status)
         finally:
             ms = (time.perf_counter() - t0) * 1000
-            logger.info("%s %s %d %.0fms", scope["method"], Request(scope).url, status, ms)
+            breakdown = record.summary()
+            logger.info("%s %s %d %.0fms%s", scope["method"], Request(scope).url, status, ms,
+                        f" {breakdown}" if breakdown else "")
 
 
 app.add_middleware(AccessLogMiddleware)

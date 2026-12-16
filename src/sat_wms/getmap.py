@@ -13,6 +13,7 @@ from fastapi import Response
 from rasterio.crs import CRS
 from rio_tiler.models import ImageData
 
+from sat_wms import timings
 from sat_wms.config import config, get_supported_crs
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
@@ -83,11 +84,13 @@ async def generate_map(
     except ValueError as exc:
         raise WmsRequestError(str(exc)) from exc
 
-    latest, assets = await asyncio.gather(
-        mda.get_latest_time(wms.layer_name),
-        mda.get_map_assets(wms.layer_name, list(wms.bbox), start_dt, end_dt, src_srid=wms.srid),
-    )
+    with timings.stage("catalogue"):
+        latest, assets = await asyncio.gather(
+            mda.get_latest_time(wms.layer_name),
+            mda.get_map_assets(wms.layer_name, list(wms.bbox), start_dt, end_dt, src_srid=wms.srid),
+        )
     assets = allowed_assets(assets)
+    timings.note("scenes", len(assets))
 
     headers = {"Cache-Control": cache_control(latest, end_dt, options.interval_min,
                                               stepped=config.get("timestep_mode") == "stepped")}
@@ -182,19 +185,24 @@ async def _read_and_composite(assets, wms, client_gone=None):
     canvas = None
     gaps = None
     dst_crs_obj = CRS.from_authority(*wms.crs.split(":"))
+    read_scenes = 0
 
     for number, batch in enumerate(_read_batches(assets, wms)):
         if number:
             await ensure_wanted(client_gone)
-        images = await asyncio.gather(*(_read(filename, sub_bbox, wms.crs, col_max - col_min, row_max - row_min)
-                                        for filename, sub_bbox, col_min, row_min, col_max, row_max in batch))
-        for img, (_, _, col_min, row_min, col_max, row_max) in zip(images, batch, strict=True):
-            if img is None:
-                continue
-            if canvas is None:
-                canvas = np.zeros((img.array.shape[0], wms.height, wms.width), dtype=img.array.dtype)
-                gaps = np.ones((wms.height, wms.width), dtype=bool)
-            _merge_sub(canvas, gaps, img, col_min, row_min, col_max, row_max)
+        with timings.stage("read"):
+            images = await asyncio.gather(*(_read(filename, sub_bbox, wms.crs, col_max - col_min, row_max - row_min)
+                                            for filename, sub_bbox, col_min, row_min, col_max, row_max in batch))
+        read_scenes += len(batch)
+        timings.note("read_scenes", read_scenes)
+        with timings.stage("composite"):
+            for img, (_, _, col_min, row_min, col_max, row_max) in zip(images, batch, strict=True):
+                if img is None:
+                    continue
+                if canvas is None:
+                    canvas = np.zeros((img.array.shape[0], wms.height, wms.width), dtype=img.array.dtype)
+                    gaps = np.ones((wms.height, wms.width), dtype=bool)
+                _merge_sub(canvas, gaps, img, col_min, row_min, col_max, row_max)
         del images
         if gaps is not None and not np.any(gaps):
             break
