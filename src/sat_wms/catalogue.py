@@ -9,6 +9,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_BBOX_CRS = "EPSG:3575"
 
 
+def bbox_crs_of(layer: dict) -> str:
+    """Return the projection the bounding box of a layer summary is in."""
+    return layer.get("bbox_crs", DEFAULT_BBOX_CRS)
+
+
 class Catalogue(Protocol):
     """The queries a catalogue backend (PostGIS, MongoDB or a CSV file) answers."""
 
@@ -23,7 +28,7 @@ class Catalogue(Protocol):
         """Return the time of the newest scene of a layer, or None if it has none."""
 
     async def get_map_assets(
-        self, layer_name: str, bbox_list: list[float], start_dt: datetime, end_dt: datetime, src_srid: int = 3575,
+        self, layer_name: str, bbox_list: list[float], start_dt: datetime, end_dt: datetime, src_srid: int,
     ) -> list[dict]:
         """List the scenes of the time window that intersect the box, newest first.
 
@@ -32,7 +37,7 @@ class Catalogue(Protocol):
         """
 
     async def get_scene_at(
-        self, layer_name: str, x: float, y: float, start_dt: datetime, end_dt: datetime, src_srid: int = 3575,
+        self, layer_name: str, x: float, y: float, start_dt: datetime, end_dt: datetime, src_srid: int,
     ) -> dict | None:
         """Describe the newest scene of the time window whose footprint covers the point, or None.
 

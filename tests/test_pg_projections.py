@@ -99,9 +99,16 @@ async def test_a_footprint_with_a_corner_that_has_no_place_in_the_projection_of_
 
 
 @pytest.mark.asyncio
-async def test_a_request_that_has_no_place_in_the_projection_of_the_layer_finds_nothing(granules):
-    """A box wider than the whole of EPSG:3575 cannot be put in another projection."""
+async def test_a_box_that_has_no_place_in_the_projection_of_the_layer_finds_the_scenes_of_the_time_window(granules):
+    """A box wider than the whole of EPSG:3575 cannot be put in another projection: it is taken to cover everything."""
+    await granules("south-ice", datetime(2026, 12, 9, 16, 10), "/data/south.tif", ANTARCTIC_3031, 3031)
+    await granules("south-ice", datetime(2026, 12, 9, 18, 10), "/data/later.tif", ANTARCTIC_3031, 3031)
+    mda = PooledMetadataRepository(granules.pool)
+    assert await _found(mda, "south-ice", [-13e6, -13e6, 13e6, 13e6], 3575) == ["/data/south.tif"]
+
+
+@pytest.mark.asyncio
+async def test_a_point_that_has_no_place_in_the_projection_of_the_layer_finds_nothing(granules):
     await granules("south-ice", datetime(2026, 12, 9, 16, 10), "/data/south.tif", ANTARCTIC_3031, 3031)
     mda = PooledMetadataRepository(granules.pool)
-    assert await _found(mda, "south-ice", [-13e6, -13e6, 13e6, 13e6], 3575) == []
     assert await mda.get_scene_at("south-ice", 13e6, 13e6, *WINDOW, src_srid=3575) is None

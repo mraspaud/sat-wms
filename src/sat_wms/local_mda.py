@@ -2,11 +2,11 @@
 import csv
 import math
 from datetime import datetime, timezone
-from functools import lru_cache
 
-from pyproj import Transformer
 from shapely import wkt
 from shapely.geometry import Point, box
+
+from sat_wms.projections import transformer
 
 
 class LocalMetadataRepository:
@@ -90,13 +90,9 @@ class LocalMetadataRepository:
 def _point_in(x, y, src_srid, dst_srid):
     """The point as a geometry in the CRS of a granule (an empty one if it cannot be projected there)."""
     if src_srid != dst_srid:
-        x, y = _transformer(src_srid, dst_srid).transform(x, y)
+        x, y = transformer(f"EPSG:{src_srid}", f"EPSG:{dst_srid}").transform(x, y)
     return Point(x, y) if math.isfinite(x) and math.isfinite(y) else Point()
 
-
-@lru_cache(maxsize=16)
-def _transformer(src_srid, dst_srid):
-    return Transformer.from_crs(f"EPSG:{src_srid}", f"EPSG:{dst_srid}", always_xy=True)
 
 
 def make_mda(conn_str: str) -> "LocalMetadataRepository":

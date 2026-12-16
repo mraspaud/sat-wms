@@ -14,7 +14,7 @@ from fastapi import Response
 from rio_tiler.errors import TileOutsideBounds
 
 from sat_wms import timings
-from sat_wms.catalogue import DEFAULT_BBOX_CRS, Catalogue
+from sat_wms.catalogue import Catalogue, bbox_crs_of
 from sat_wms.config import config, get_supported_crs
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import (
@@ -85,7 +85,7 @@ async def generate_wmts_capabilities(
     stepped = config.get("timestep_mode") == "stepped"
     layers = []
     for layer in raw_layers:
-        lon_min, lat_min, lon_max, lat_max = _bbox_to_wgs84(layer["bbox"], layer.get("bbox_crs", DEFAULT_BBOX_CRS))
+        lon_min, lat_min, lon_max, lat_max = _bbox_to_wgs84(layer["bbox"], bbox_crs_of(layer))
         entry = {
             "layer_name": layer_name_prefix + layer["layer_name"],
             "start_str": floor_dt(layer["start_time"], interval_min).strftime("%Y-%m-%dT%H:%M:00Z"),

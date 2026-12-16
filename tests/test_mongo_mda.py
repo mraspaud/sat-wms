@@ -240,7 +240,7 @@ def test_reprojecting_a_box_costs_a_bounded_number_of_points_whatever_its_size(m
     from sat_wms import mongo_mda
 
     transformer = _CountingTransformer()
-    monkeypatch.setattr(mongo_mda, "_transformer", lambda src, dst: transformer)
+    monkeypatch.setattr(mongo_mda.projections, "transformer", lambda src, dst: transformer)
     mongo_mda._reproject_box([-half_size, -half_size, half_size, half_size], "EPSG:3857", "EPSG:3575")
     assert 0 < transformer.points <= 1100
 
@@ -249,7 +249,7 @@ def test_reprojecting_a_small_box_keeps_the_fine_densification(monkeypatch):
     from sat_wms import mongo_mda
 
     transformer = _CountingTransformer()
-    monkeypatch.setattr(mongo_mda, "_transformer", lambda src, dst: transformer)
+    monkeypatch.setattr(mongo_mda.projections, "transformer", lambda src, dst: transformer)
     mongo_mda._reproject_box([0, 0, 4_000_000, 4_000_000], "EPSG:3857", "EPSG:3575")
     assert transformer.points == 161
 

@@ -24,12 +24,10 @@ import time
 from urllib.parse import urlparse
 
 import shapely
-from pyproj import CRS
 from shapely.geometry import box
 
+from sat_wms import projections
 from sat_wms.catalogue import LayerProjections
-from sat_wms.projections import bounds_in
-from sat_wms.projections import transformer as _transformer
 
 # How long, in seconds, the projection found for a layer is relied on before it is looked up again.
 _PROJECTION_KEPT_FOR = 300.0
@@ -140,7 +138,7 @@ class MongoMetadataRepository:
             footprint = shapely.from_wkt(document["footprint"]["geometry"])
             if requested is not None and not requested.intersects(footprint):
                 continue
-            bbox = bounds_in(footprint, projection, request_crs)
+            bbox = projections.bounds_in(footprint, projection, request_crs)
             if bbox is None:
                 continue
             assets.append({"filename": uri_to_filename(document["uri"]), "bbox": bbox, "bbox_srid": src_srid})
@@ -156,16 +154,16 @@ class MongoMetadataRepository:
             return None
         request_crs = f"EPSG:{src_srid}"
         if request_crs != projection:
-            x, y = _transformer(request_crs, projection).transform(x, y)
+            x, y = projections.transformer(request_crs, projection).transform(x, y)
         if not (math.isfinite(x) and math.isfinite(y)):
             return None
         query = self._files(projection, layer_name, start_dt, end_dt) | {
             "footprint.minx": {"$lte": x}, "footprint.maxx": {"$gte": x},
             "footprint.miny": {"$lte": y}, "footprint.maxy": {"$gte": y},
         }
-        projection = {"start_time": True, "footprint.geometry": True, **dict.fromkeys(_SCENE_FIELDS, True)}
+        fields = {"start_time": True, "footprint.geometry": True, **dict.fromkeys(_SCENE_FIELDS, True)}
         point = shapely.Point(x, y)
-        async for document in self._collection.find(query, projection=projection, sort=[("start_time", -1)]):
+        async for document in self._collection.find(query, projection=fields, sort=[("start_time", -1)]):
             if shapely.from_wkt(document["footprint"]["geometry"]).intersects(point):
                 scene = {"time": document["start_time"]}
                 scene.update({field: document[field] for field in _SCENE_FIELDS if document.get(field) is not None})
@@ -175,10 +173,6 @@ class MongoMetadataRepository:
 
 # What is told about a scene, besides its time, when the recorded message has it.
 _SCENE_FIELDS = ("platform_name", "instrument_mode")
-
-
-# Upper bound on how finely the edges of a requested box are densified before reprojection.
-_MAX_SEGMENTS_PER_EDGE = 256
 
 
 def uri_to_filename(uri):
@@ -203,11 +197,8 @@ def _reproject_box(bbox, src_crs, dst_crs):
     outline = box(*bbox)
     if src_crs == dst_crs:
         return outline
-    minx, miny, maxx, maxy = bbox
-    finest = 1.0 if CRS.from_user_input(src_crs).is_geographic else 1e5
-    segment_length = max(finest, max(maxx - minx, maxy - miny) / _MAX_SEGMENTS_PER_EDGE)
-    outline = shapely.segmentize(outline, segment_length)
-    transformer = _transformer(src_crs, dst_crs)
+    outline = shapely.segmentize(outline, projections.segment_length(bbox, src_crs))
+    transformer = projections.transformer(src_crs, dst_crs)
     coords = shapely.get_coordinates(outline)
     xs, ys = transformer.transform(coords[:, 0], coords[:, 1])
     if not (all(map(math.isfinite, xs)) and all(map(math.isfinite, ys))):
