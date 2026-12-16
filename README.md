@@ -151,6 +151,7 @@ All endpoints share a `{duration}` path prefix (e.g. `30m`, `2h`, `1d`) that set
 |---|---|
 | `GetCapabilities` | `GET /{duration}/?REQUEST=GetCapabilities` |
 | `GetMap` | `GET /{duration}/?REQUEST=GetMap&...` |
+| `GetFeatureInfo` | `GET /{duration}/?REQUEST=GetFeatureInfo&...&I=...&J=...&INFO_FORMAT=...` |
 
 ### WMTS
 
@@ -159,10 +160,31 @@ All endpoints share a `{duration}` path prefix (e.g. `30m`, `2h`, `1d`) that set
 | `GetCapabilities` (KVP) | `GET /{duration}/wmts/?REQUEST=GetCapabilities` |
 | `GetTile` (KVP) | `GET /{duration}/wmts/?REQUEST=GetTile&LAYER=...&TILEMATRIXSET=...&TILEMATRIX=...&TILEROW=...&TILECOL=...` |
 | `GetTile` (REST) | `GET /{duration}/wmts/{layer}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}` |
+| `GetFeatureInfo` (KVP) | `GET /{duration}/wmts/?REQUEST=GetFeatureInfo&LAYER=...&TILEMATRIXSET=...&TILEMATRIX=...&TILEROW=...&TILECOL=...&I=...&J=...&INFOFORMAT=...` |
+| `GetFeatureInfo` (REST) | `GET /{duration}/wmts/{layer}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}/{J}/{I}.json` (or `.html`, `.txt`) |
 
 The WMTS capabilities document uses OGC URN CRS identifiers (`urn:ogc:def:crs:EPSG::XXXX`), which OpenLayers resolves correctly via `ol/proj`.
 
 The service title in both WMS and WMTS capabilities includes the duration suffix, e.g. `"Sat-WMS (30m)"`, so clients can distinguish windows.
+
+### GetFeatureInfo: which scene is shown here?
+
+A layer is a mosaic of the scenes of its time window, the newest on top. `GetFeatureInfo` tells which scene is
+shown at a pixel of a map (WMS) or of a tile (WMTS), for the same `TIME` as the image:
+
+```json
+{"type": "FeatureCollection", "features": [{"type": "Feature",
+  "geometry": {"type": "Point", "coordinates": [10500.0, -2179500.0]},
+  "properties": {"layer": "sar-ice", "time": "2026-12-09T16:14:17Z",
+                 "platform_name": "RS02", "instrument_mode": "ScanSAR Wide"}}]}
+```
+
+- The formats are `application/json` (GeoJSON, the default), `text/html` and `text/plain`.
+- `time` is the acquisition time of the scene. `platform_name` and `instrument_mode` are told when the catalogue
+  has them, which is the case with MongoDB (they are fields of the recorded messages) and not with PostGIS or CSV.
+- Where no scene has data, the collection is empty.
+- The answer comes from the footprints in the catalogue, no image is opened. Within a few pixels of the edge of a
+  scene, where a footprint can be slightly wider than the data, the map may show the scene underneath instead.
 
 ## Configuration
 
