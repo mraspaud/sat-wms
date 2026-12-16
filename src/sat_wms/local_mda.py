@@ -1,9 +1,12 @@
 """CSV-backed metadata repository and MDA factory."""
 import csv
+import math
 from datetime import datetime, timezone
 
 from shapely import wkt
-from shapely.geometry import box
+from shapely.geometry import Point, box
+
+from sat_wms.projections import transformer
 
 
 class LocalMetadataRepository:
@@ -70,6 +73,26 @@ class LocalMetadataRepository:
             {"filename": g["filename"], "bbox": tuple(float(v) for v in g["geom"].bounds), "bbox_srid": g["srid"]}
             for g in matches
         ]
+
+    async def get_scene_at(self, layer_name, x, y, start_dt, end_dt, src_srid=3575):
+        """Describe the newest scene of the time window whose footprint covers the point, or None."""
+        newest = None
+        for g in self.granules:
+            if g["product_name"] != layer_name or not start_dt <= g["time"] <= end_dt:
+                continue
+            if newest is not None and g["time"] <= newest["time"]:
+                continue
+            if g["geom"].intersects(_point_in(x, y, src_srid, g["srid"])):
+                newest = g
+        return {"time": newest["time"]} if newest else None
+
+
+def _point_in(x, y, src_srid, dst_srid):
+    """The point as a geometry in the CRS of a granule (an empty one if it cannot be projected there)."""
+    if src_srid != dst_srid:
+        x, y = transformer(f"EPSG:{src_srid}", f"EPSG:{dst_srid}").transform(x, y)
+    return Point(x, y) if math.isfinite(x) and math.isfinite(y) else Point()
+
 
 
 def make_mda(conn_str: str) -> "LocalMetadataRepository":

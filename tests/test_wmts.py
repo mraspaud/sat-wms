@@ -272,13 +272,6 @@ async def test_generate_tile_cache_control_short_ttl_for_latest():
 # ---------------------------------------------------------------------------
 
 
-def test_composite_tiles_batch_size_is_large_enough_for_sar():
-    """_BATCH_SIZE must be >= 32 to minimise sequential round-trips for large SAR windows."""
-    from sat_wms.wmts import _BATCH_SIZE
-
-    assert _BATCH_SIZE >= 32
-
-
 @pytest.mark.asyncio
 async def test_generate_tile_serves_from_disk_cache(tmp_path):
     """generate_tile returns cached bytes when the DB-derived files_key matches a disk cache entry."""
@@ -325,14 +318,13 @@ async def test_generate_tile_serves_from_disk_cache(tmp_path):
 
 @pytest.mark.asyncio
 async def test_generate_tile_writes_rendered_tile_to_cache(tmp_path, synth_mda):
-    """After rendering, generate_tile stores the result in the disk cache keyed by files_key."""
-    import hashlib
+    """After rendering, generate_tile stores the result in the disk cache and serves it from there."""
     from datetime import timedelta
+    from unittest.mock import patch
 
     from sat_wms.config import config
-    from sat_wms.tile_cache import TileCache
     from sat_wms.tms_registry import build_registry
-    from sat_wms.wmts import generate_tile
+    from sat_wms.wmts import _read_tile, generate_tile
 
     build_registry(["EPSG:3575"])
 
@@ -346,17 +338,20 @@ async def test_generate_tile_writes_rendered_tile_to_cache(tmp_path, synth_mda):
             fmt="PNG",
         )
 
-    assert resp.status_code == 200
-    assets = await synth_mda.get_map_assets()
-    import os
-    parts = []
-    for a in assets:
-        st = os.stat(a["filename"])
-        parts.append(f"{a['filename']}|{st.st_mtime_ns}|{st.st_size}")
-    files_key = hashlib.sha1("||".join(sorted(parts)).encode()).hexdigest()[:16]  # noqa: S324
-    cache = TileCache(cache_dir=str(tmp_path))
-    cached = cache.get("true_color_day", "NorthPolarLAEAEurope", 3, 4, 3, files_key, "png")
-    assert cached == resp.body
+        assert resp.status_code == 200
+        _read_tile.cache_clear()
+        with patch("sat_wms.wmts._read_tile", side_effect=AssertionError("the tile was rendered again")):
+            again = await generate_tile(
+                synth_mda,
+                "true_color_day",
+                TileCoord("NorthPolarLAEAEurope", 3, 4, 3),
+                duration=timedelta(hours=6),
+                time_str="2026-03-24T06:00:00Z",
+                fmt="PNG",
+            )
+
+    assert any(tmp_path.rglob("*.png"))
+    assert again.body == resp.body
 
 
 def test_read_tile_uses_bilinear_resampling():
@@ -381,49 +376,6 @@ def test_read_tile_uses_bilinear_resampling():
 
     mock_cog.tile.assert_called_once_with(3, 4, 3, resampling_method="bilinear")
 
-
-def test_read_tile_gcp_file_pre_wraps_to_tms_crs(tmp_path):
-    """_read_tile must wrap GCP-based COGs in a WarpedVRT targeting the TMS CRS.
-
-    This ensures GDAL overview selection operates in metres (the TMS CRS units)
-    rather than degrees, which prevents pixelation at high latitudes.
-    """
-    import numpy as np
-    import rasterio
-    from rasterio.control import GroundControlPoint
-    from rasterio.crs import CRS
-
-    from sat_wms.tms_registry import build_registry, get_by_name
-    from sat_wms.wmts import _read_tile, _read_tile_sync
-
-    build_registry(["EPSG:3575"])
-    _read_tile.cache_clear()
-
-    # A small GeoTIFF with GCPs in EPSG:4326 covering Arctic Norway (~74°N, 10-11°E).
-    fp = str(tmp_path / "gcp.tif")
-    with rasterio.open(fp, "w", driver="GTiff", height=16, width=16, count=1, dtype="uint8") as ds:
-        ds.write(np.zeros((1, 16, 16), dtype="uint8"))
-        ds._set_gcps([  # noqa: SLF001
-            GroundControlPoint(row=0, col=0, x=10.0, y=74.0),
-            GroundControlPoint(row=0, col=15, x=11.0, y=74.0),
-            GroundControlPoint(row=15, col=0, x=10.0, y=73.0),
-            GroundControlPoint(row=15, col=15, x=11.0, y=73.0),
-        ], CRS.from_epsg(4326))
-
-    tms = get_by_name("NorthPolarLAEAEurope")
-    captured_crs = []
-    real_warp = rasterio.vrt.WarpedVRT
-
-    def spy_vrt(src, **kwargs):
-        captured_crs.append(kwargs.get("crs"))
-        return real_warp(src, **kwargs)
-
-    from unittest.mock import patch
-    with patch("rasterio.vrt.WarpedVRT", side_effect=spy_vrt):
-        _read_tile_sync(fp, "NorthPolarLAEAEurope", 3, 4, 3)
-
-    assert captured_crs, "WarpedVRT was not called — GCP file must be pre-wrapped"
-    assert captured_crs[0] == tms.crs, f"WarpedVRT must target TMS CRS {tms.crs}, got {captured_crs[0]}"
 
 @pytest.fixture
 def wmts_client(local_mda):

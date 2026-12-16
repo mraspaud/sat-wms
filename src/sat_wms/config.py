@@ -5,6 +5,7 @@ config = Config("sat_wms", defaults=[{
     "database_url": "postgresql://user:pass@localhost/viirs_db",
     "base_url": "http://localhost:8000",
     "wms_title": "Sat-WMS",
+    "log_level": "info",
     "supported_crs": ["EPSG:3575", "EPSG:3857", "EPSG:5041", "EPSG:4326"],
     "granule_interval": "5m",
     "force_webp": False,
@@ -14,7 +15,14 @@ config = Config("sat_wms", defaults=[{
     # in-process tile read cache. Each entry holds a NumPy masked array; at
     # 512×512 RGBA that's roughly 1 MB per entry, so 1024 ≈ 1 GB.
     "tile_cache_entries": 128,
+    # Scenes a WMTS tile reads at a time, newest first, before checking whether it is filled.
+    # Small values skip the older scenes of tiles the newest ones cover; large values read
+    # everything at once.
+    "tile_read_batch_size": 4,
     "products_table_name": "public.products_sat",
+    # MongoDB catalogue (database_url starting with mongodb://): the collection holding the
+    # recorded product messages.
+    "mongodb_collection": "products",
     # Disk tile cache: set tile_cache_dir to a writable path to enable.
     "tile_cache_dir": "",
     "tile_cache_ttl_days": 7,

@@ -1,6 +1,6 @@
 # sat-wms
 
-OGC WMS 1.3.0 and WMTS 1.0.0 server for time-based EO satellite data, backed by PostGIS or CSV.
+OGC WMS 1.3.0 and WMTS 1.0.0 server for time-based EO satellite data, backed by PostGIS, MongoDB or CSV.
 
 Serves `GetCapabilities`, `GetMap` (WMS), and `GetTile` (WMTS) requests over a `public.products_viirs` PostGIS table. `GetMap`/`GetTile` composite Cloud-Optimized GeoTIFFs (COGs) newest-first into a single PNG or WebP tile.
 
@@ -38,6 +38,10 @@ CREATE TABLE public.products_viirs (
 );
 ```
 
+The footprints of a layer are compared in the projection (SRID) they are stored in. Keep one
+projection per layer: if a layer has footprints in several, only those in the projection of its
+newest granule are served, and a warning in the log says so.
+
 ## Running
 
 ### Without a database — CSV mode
@@ -67,6 +71,51 @@ uv run --group scripts python scripts/make_csv.py \
 
 ```bash
 SAT_WMS_DATABASE_URL=catalogue.csv uv run fastapi dev main.py
+```
+
+### With MongoDB
+
+Set the database URL to a `mongodb://` (or `mongodb+srv://`) URL that names the database:
+
+```bash
+SAT_WMS_DATABASE_URL=mongodb://localhost:27017/satellite \
+SAT_WMS_MONGODB_COLLECTION=products \
+uv run fastapi dev main.py
+```
+
+The collection holds one document per product file, as recorded from the posttroll messages that
+trollflow2 publishes (for example with [pytroll-db](https://github.com/pytroll/pytroll-db)). The
+server reads these fields and ignores the rest:
+
+```json
+{
+  "uri": "/data/20261209_161417-RS02-ScanSARWide-sar-ice-log.tiff",
+  "productname": "sar-ice-log",
+  "start_time": "2026-12-09T16:14:17.418Z",
+  "footprint": {
+    "crs": "EPSG:3575",
+    "minx": 53000.0, "miny": -3180000.0, "maxx": 640000.0, "maxy": -2580000.0,
+    "geometry": "POLYGON((...))"
+  }
+}
+```
+
+- `productname` is the layer name and `start_time` (a date, in UTC) the granule time.
+- `uri` is opened as a local path when it is a plain path, `file://` or `ssh://host/path` (the form
+  pytroll-db records); other schemes such as `s3://` are passed on unchanged.
+- `footprint` is the outline of the data, precomputed in the projection its `crs` names: its
+  bounds as numbers and its shape as WKT. The server takes the projection of a layer from its
+  documents, so a layer over the Arctic can have its footprints in EPSG:3575 and one over
+  Antarctica in EPSG:3031. Keep one projection per layer: if a layer has footprints in
+  several, only those in the projection of its newest scene are served, and a warning in the
+  log says so. Documents without a footprint or without `uri` are ignored. The
+  [trollflow2-footprint](https://github.com/mraspaud/trollflow2-footprint) plugin adds this block
+  to the messages.
+
+The server only reads from the collection. For speed, create this index once:
+
+```js
+db.products.createIndex({productname: 1, start_time: -1})
 ```
 
 ### Development (PostGIS)
@@ -109,6 +158,7 @@ All endpoints share a `{duration}` path prefix (e.g. `30m`, `2h`, `1d`) that set
 |---|---|
 | `GetCapabilities` | `GET /{duration}/?REQUEST=GetCapabilities` |
 | `GetMap` | `GET /{duration}/?REQUEST=GetMap&...` |
+| `GetFeatureInfo` | `GET /{duration}/?REQUEST=GetFeatureInfo&...&I=...&J=...&INFO_FORMAT=...` |
 
 ### WMTS
 
@@ -117,10 +167,31 @@ All endpoints share a `{duration}` path prefix (e.g. `30m`, `2h`, `1d`) that set
 | `GetCapabilities` (KVP) | `GET /{duration}/wmts/?REQUEST=GetCapabilities` |
 | `GetTile` (KVP) | `GET /{duration}/wmts/?REQUEST=GetTile&LAYER=...&TILEMATRIXSET=...&TILEMATRIX=...&TILEROW=...&TILECOL=...` |
 | `GetTile` (REST) | `GET /{duration}/wmts/{layer}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}` |
+| `GetFeatureInfo` (KVP) | `GET /{duration}/wmts/?REQUEST=GetFeatureInfo&LAYER=...&TILEMATRIXSET=...&TILEMATRIX=...&TILEROW=...&TILECOL=...&I=...&J=...&INFOFORMAT=...` |
+| `GetFeatureInfo` (REST) | `GET /{duration}/wmts/{layer}/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}/{J}/{I}.json` (or `.html`, `.txt`) |
 
 The WMTS capabilities document uses OGC URN CRS identifiers (`urn:ogc:def:crs:EPSG::XXXX`), which OpenLayers resolves correctly via `ol/proj`.
 
 The service title in both WMS and WMTS capabilities includes the duration suffix, e.g. `"Sat-WMS (30m)"`, so clients can distinguish windows.
+
+### GetFeatureInfo: which scene is shown here?
+
+A layer is a mosaic of the scenes of its time window, the newest on top. `GetFeatureInfo` tells which scene is
+shown at a pixel of a map (WMS) or of a tile (WMTS), for the same `TIME` as the image:
+
+```json
+{"type": "FeatureCollection", "features": [{"type": "Feature",
+  "geometry": {"type": "Point", "coordinates": [10500.0, -2179500.0]},
+  "properties": {"layer": "sar-ice", "time": "2026-12-09T16:14:17Z",
+                 "platform_name": "RS02", "instrument_mode": "ScanSAR Wide"}}]}
+```
+
+- The formats are `application/json` (GeoJSON, the default), `text/html` and `text/plain`.
+- `time` is the acquisition time of the scene. `platform_name` and `instrument_mode` are told when the catalogue
+  has them, which is the case with MongoDB (they are fields of the recorded messages) and not with PostGIS or CSV.
+- Where no scene has data, the collection is empty.
+- The answer comes from the footprints in the catalogue, no image is opened. Within a few pixels of the edge of a
+  scene, where a footprint can be slightly wider than the data, the map may show the scene underneath instead.
 
 ## Configuration
 
@@ -128,7 +199,8 @@ All settings are read from environment variables at startup with the prefix `SAT
 
 | Variable | Default | Description |
 |---|---|---|
-| `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string |
+| `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string, `mongodb://` URL, or path to a `.csv` catalogue |
+| `SAT_WMS_MONGODB_COLLECTION` | `products` | Collection holding the product documents when the database URL is a MongoDB one |
 | `SAT_WMS_BASE_URL` | `http://localhost:8000` | Public base URL included in `OnlineResource` |
 | `SAT_WMS_WMS_TITLE` | `Sat-WMS` | Base service title in GetCapabilities (duration suffix appended automatically) |
 | `SAT_WMS_GRANULE_INTERVAL` | `5m` | Granule repeat cycle (`5m`, `10m`, `15m`, `1h`, …) |
@@ -136,6 +208,8 @@ All settings are read from environment variables at startup with the prefix `SAT
 | `SAT_WMS_EMPTY_NO_CONTENT` | `false` | Return HTTP 204 instead of a transparent tile when no data is available |
 | `SAT_WMS_WMTS_MAX_ZOOM` | `9` | Maximum zoom level advertised and served by WMTS |
 | `SAT_WMS_TILE_CACHE_ENTRIES` | `128` | Number of COG tile reads to keep in memory (~1 MB each, so `1024` ≈ 1 GB) |
+| `SAT_WMS_LOG_LEVEL` | `info` | Level of the server's own log (see [Request log](#request-log)) |
+| `SAT_WMS_TILE_READ_BATCH_SIZE` | `4` | Scenes a WMTS tile reads at a time, newest first; reading stops once the tile has no gaps |
 | `SAT_WMS_TILE_CACHE_DIR` | *(disabled)* | Directory for the **disk tile cache** (see [Disk tile cache](#disk-tile-cache)). Leave empty to disable. |
 | `SAT_WMS_TILE_CACHE_TTL_DAYS` | `7` | Disk cache TTL in days — tiles older than this are evicted on next access |
 | `SAT_WMS_TIMESTEP_MODE` | `interval` | `interval` = fixed-width time buckets (VIIRS-style); `stepped` = discrete "latest + N historical snapshots" (SAR-style) |
@@ -201,9 +275,37 @@ export SAT_WMS_MAX_WAITING_RENDERS="200"          # shed load instead of queuein
 Requests with a malformed `TIME` or `BBOX`, an unsupported `CRS` or an oversized image get a 400. A `BBOX` may be as
 wide as a client likes: only non-finite values are refused.
 
+## Request log
+
+The server writes one line per request to standard error, with the UTC time, the status, the total time and where
+that time went:
+
+```
+2026-12-16T10:31:51Z INFO sat_wms.access GET http://host/48h/wmts/sar-ice/NorthPolarLAEAEurope/5/22/16?TIME=... 200 412ms catalogue=4ms wait=0ms read=350ms composite=21ms encode=35ms scenes=9 read_scenes=7 cache=miss
+```
+
+| Word | Meaning |
+|---|---|
+| `catalogue` | Time of the catalogue queries |
+| `wait` | Time spent waiting for a free render slot |
+| `read` | Time spent reading the scenes (reads served from the in-memory cache are near zero) |
+| `composite` | Time spent merging the scenes into one image |
+| `encode` | Time spent encoding the image |
+| `scenes` | Scenes the catalogue found for the request |
+| `read_scenes` | Scenes actually read: reading stops once the image has no gaps left |
+| `cache` | `hit` or `miss` of the disk tile cache, when it is enabled |
+
+A stage the request did not go through is left out, so a tile served from the disk cache has no `read` or `encode`.
+The line holds the address of the request and nothing about who made it: no client address, no headers. The
+database URL is never logged.
+
+The log is set up only when nothing else has configured logging (for the `sat_wms` loggers or at the root), so
+uvicorn's `--log-config` still takes precedence. uvicorn's own access log (`"GET ..." 200 OK`, with the client
+address) is separate; turn it off with `--no-access-log` to avoid two lines per request.
+
 ## Testing
 
-The test suite uses a CSV-backed stub repository so no database is required.
+The test suite uses a CSV-backed stub repository so no database is required. The MongoDB tests need a real server: they start a `mongod` found on the `PATH`, or use the one at `SAT_WMS_TEST_MONGODB_URL`, and are skipped when neither is available. The tests of the PostGIS queries in other projections run against the database at `SAT_WMS_TEST_POSTGIS_URL` (a PostgreSQL database where the PostGIS extension can be created), and are skipped without it.
 
 ```bash
 # Run all tests
@@ -233,14 +335,19 @@ export SAT_WMS_TILE_CACHE_DIR=/var/cache/sat-wms
 export SAT_WMS_TILE_CACHE_TTL_DAYS=7
 ```
 
-Cache layout: `{cache_dir}/{layer}/{tms_id}/{z}/{y}/{x}_{time_bucket}.{ext}`.
+Cache layout: `{cache_dir}/{layer}/{tms_id}/{z}/{y}/{x}_{key}.{ext}`.
 
-In **`interval` mode** (default), `time_bucket = floor(request_time, granule_interval)`.  
-In **`stepped` mode**, `time_bucket = exact_request_time` — tiles are keyed to the discrete times advertised in GetCapabilities.
+The key is a hash of the scenes the tile was drawn from (file name, modification time and size), not of the time or the time window asked for:
 
-The latest time-bucket is automatically re-rendered after one `granule_interval` so that fresh data is picked up as new granules arrive; all other tiles are held for `tile_cache_ttl_days` days.
+- A tile **without gaps** is stored under the scenes that were read to fill it, the newest ones over it. It stays valid while those are the newest scenes over the tile: older scenes hidden under them can leave or enter the time window, and other windows (`12h`, `96h`, ...) and time steps showing the same scenes on top share the tile.
+- A tile **with gaps** is stored under all the scenes over it, and is drawn again as soon as that list changes.
+- A new scene over a tile, or a scene file that is rewritten, always gives a new key, so a stale tile is never served.
 
-In `stepped` mode, when the "latest" time advances (a new granule has been ingested), only tiles that overlap newly-added or newly-removed data are re-rendered.  All other tiles are **hard-linked** to the new time-bucket key (no re-render, no data duplication).  A `_latest.txt` file in `{cache_dir}/{layer}/{tms_id}/` tracks the previous "latest" bucket for this optimisation.
+The catalogue is asked for the scenes on every request (a few milliseconds), which is what makes this safe when data arrives late. Tiles not asked for during `tile_cache_ttl_days` days are removed.
+
+### Browser cache
+
+Each tile carries an `ETag` made of the same key. When the `Cache-Control` lifetime of a tile has passed (60 s for the latest time), the browser asks again with `If-None-Match` and gets a `304 Not Modified` without the image if the tile is still the same. Tiles over areas without any scene are answered from a transparent tile that is made once.
 
 Disk usage is roughly `(tiles per session) × (tile size)`.  For SAR at z=5 over a 48 h window, expect ~1–3 MB per tile.
 
@@ -302,7 +409,9 @@ Sentinel-1 IW granules need to be in Cloud-Optimized GeoTIFF format with a prope
 
 ### GCP-only files (automatic handling)
 
-sat-wms automatically handles COGs that carry **GCPs in EPSG:4326** and no affine transform (the native output of many SAR processors).  At read time, `_read_tile` and `_read_one` detect GCPs and pre-wrap the file in a `WarpedVRT` targeting the serving CRS (EPSG:3575 for WMTS, the requested CRS for WMS GetMap) before passing it to `rio-tiler`.  This ensures GDAL selects overviews in metres rather than degrees, preventing pixelation that would otherwise worsen at high latitudes.
+sat-wms automatically handles COGs that carry **GCPs in EPSG:4326** and no affine transform (the native output of many SAR processors).
+
+The tile or the map is warped straight from the file, with a thin plate spline through the GCPs, from the overview whose pixels fit those asked for (the coarsest one that is at most 10 % coarser).
 
 No configuration is needed.  Files with a conventional affine CRS are passed through unchanged.
 

@@ -19,18 +19,24 @@
                 {%- endfor %}
                 <DCPType><HTTP><Get><OnlineResource xlink:href="{{ online_resource }}" /></Get></HTTP></DCPType>
             </GetMap>
+            <GetFeatureInfo>
+                {%- for fmt in info_formats %}
+                <Format>{{ fmt }}</Format>
+                {%- endfor %}
+                <DCPType><HTTP><Get><OnlineResource xlink:href="{{ online_resource }}" /></Get></HTTP></DCPType>
+            </GetFeatureInfo>
         </Request>
         <Layer>
             <Title>{{ title }}</Title>
             {%- for layer in layers %}
-            <Layer queryable="0">
+            <Layer queryable="1">
                 <Name>{{ layer.layer_name }}</Name>
                 <Title>{{ layer.layer_name }}</Title>
                 {%- for crs in supported_crs %}
                 <CRS>{{ crs }}</CRS>
                 {%- endfor %}
                 {# Snapped BBOX logic handled in Python #}
-                <BoundingBox CRS="EPSG:3575" 
+                <BoundingBox CRS="{{ layer.bbox_crs }}" 
                     minx="{{ layer.minx }}" miny="{{ layer.miny }}" 
                     maxx="{{ layer.maxx }}" maxy="{{ layer.maxy }}" />
                 {% if layer.time_values %}

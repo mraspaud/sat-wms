@@ -262,12 +262,13 @@ def test_read_one_missing_file_returns_none():
     assert result is None
 
 
-def test_read_one_gcp_file_pre_wraps_to_dst_crs(tmp_path):
-    """_read_one must wrap GCP-based COGs in a WarpedVRT targeting dst_crs."""
+def test_read_one_puts_a_gcp_file_where_its_control_points_say(tmp_path):
+    """A scene georeferenced by GCPs is read in the CRS of the map, and only where it lies."""
     import numpy as np
     import rasterio
     from rasterio.control import GroundControlPoint
     from rasterio.crs import CRS
+    from rasterio.warp import transform
 
     from sat_wms.getmap import _read_one, _read_one_sync
 
@@ -275,27 +276,27 @@ def test_read_one_gcp_file_pre_wraps_to_dst_crs(tmp_path):
 
     fp = str(tmp_path / "gcp.tif")
     with rasterio.open(fp, "w", driver="GTiff", height=16, width=16, count=1, dtype="uint8") as ds:
-        ds.write(np.zeros((1, 16, 16), dtype="uint8"))
+        ds.write(np.full((1, 16, 16), 200, dtype="uint8"))
         ds._set_gcps([  # noqa: SLF001
             GroundControlPoint(row=0, col=0, x=10.0, y=74.0),
-            GroundControlPoint(row=0, col=15, x=11.0, y=74.0),
-            GroundControlPoint(row=15, col=0, x=10.0, y=73.0),
-            GroundControlPoint(row=15, col=15, x=11.0, y=73.0),
+            GroundControlPoint(row=0, col=16, x=11.0, y=74.0),
+            GroundControlPoint(row=16, col=0, x=10.0, y=73.0),
+            GroundControlPoint(row=16, col=16, x=11.0, y=73.0),
         ], CRS.from_epsg(4326))
 
-    captured_crs = []
-    real_warp = rasterio.vrt.WarpedVRT
+    (x,), (y,) = transform(CRS.from_epsg(4326), CRS.from_epsg(3575), [10.5], [73.5])
+    over_the_scene = _read_one_sync(fp, (x - 5000, y - 5000, x + 5000, y + 5000), "EPSG:3575", 64, 64)
+    assert over_the_scene.crs == CRS.from_epsg(3575)
+    assert not over_the_scene.array.mask.any()
+    assert abs(int(over_the_scene.array.data.mean()) - 200) <= 1
 
-    def spy_vrt(src, **kwargs):
-        captured_crs.append(kwargs.get("crs"))
-        return real_warp(src, **kwargs)
+    half_over = _read_one_sync(fp, (x, y - 5000, x + 200_000, y + 5000), "EPSG:3575", 64, 64)
+    has_data = ~half_over.array.mask[0]
+    assert has_data[:, :2].all()
+    assert not has_data[:, 32:].any()
 
-    from unittest.mock import patch
-    with patch("rasterio.vrt.WarpedVRT", side_effect=spy_vrt):
-        _read_one_sync(fp, (-627608, -3909127, -340705, -3738249), "EPSG:3575", 256, 256)
-
-    assert captured_crs, "WarpedVRT was not called — GCP file must be pre-wrapped"
-    assert captured_crs[0] == CRS.from_epsg(3575)
+    away = _read_one_sync(fp, (x + 500_000, y, x + 510_000, y + 10_000), "EPSG:3575", 64, 64)
+    assert away is None or away.array.mask.all()
 
 
 @pytest.mark.asyncio

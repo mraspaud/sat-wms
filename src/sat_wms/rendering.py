@@ -15,6 +15,7 @@ import numpy as np
 from fastapi import Response
 from rio_tiler.models import ImageData
 
+from sat_wms import timings
 from sat_wms.config import config, get_data_roots
 from sat_wms.time_utils import floor_dt, parse_interval_min
 
@@ -88,7 +89,8 @@ async def render_slot(client_gone=None):
         raise ServerBusyError
     _waiting += 1
     try:
-        await RENDER_SEM.acquire()
+        with timings.stage("wait"):
+            await RENDER_SEM.acquire()
     finally:
         _waiting -= 1
     try:
@@ -96,6 +98,7 @@ async def render_slot(client_gone=None):
         yield
     finally:
         RENDER_SEM.release()
+
 
 TILE_FORMATS: dict[str, str] = {"image/png": "PNG", "image/webp": "WEBP"}
 MEDIA_TYPES: dict[str, str] = {"PNG": "image/png", "WEBP": "image/webp"}
@@ -127,6 +130,12 @@ class RenderOptions:
 
 # Shared immutable default so render entry points avoid a call in their argument defaults.
 DEFAULT_RENDER_OPTIONS = RenderOptions()
+
+
+# The formats a GetFeatureInfo answer can be asked in, the first one being the default, and the
+# extension that stands for each in the REST address of a tile's feature info.
+INFO_EXTENSIONS = {"json": "application/json", "html": "text/html", "txt": "text/plain"}
+INFO_FORMATS = tuple(INFO_EXTENSIONS.values())
 
 
 def format_from_params(params: dict) -> str:
@@ -182,45 +191,95 @@ def _is_under(filename: str, roots: list[str]) -> bool:
     return any(os.path.commonpath([resolved, root]) == root for root in roots)
 
 
-def read_cog(fp: str, dst_crs, read, *, tms=None):
-    """Open a COG and apply `read(cog)`, returning None if the file is missing on disk.
+def read_cog(fp: str, dst_crs, bounds, width: int, height: int, read, *, tms=None):
+    """Open a scene and read a grid of it, returning None if the file is missing on disk.
 
-    Rasters carrying GCPs (e.g. raw SAR granules) are pre-wrapped in a WarpedVRT
-    targeting `dst_crs` so GDAL overview selection operates in the destination CRS's
-    units. `read` is the caller's read strategy (e.g. ``cog.part(...)`` or
-    ``cog.tile(...)``) and may itself return None for out-of-bounds reads. When `tms`
-    is given it is forwarded to COGReader; otherwise COGReader keeps its own default.
+    The grid is `width` × `height` pixels over `bounds` (left, bottom, right, top) in `dst_crs`.
+    A scene with a CRS is read by `read(cog)`, the caller's way of reading that grid from a
+    COGReader (e.g. ``cog.part(...)`` or ``cog.tile(...)``), which may itself return None for
+    out-of-bounds reads; when `tms` is given it is forwarded to COGReader. A scene georeferenced
+    by ground control points (e.g. a SAR granule in satellite projection) is warped onto the grid.
 
     Imports are local so this stays cheap to import and so the thread-pool callers
     (and test monkeypatches of rasterio/rio_tiler) resolve the real objects at call time.
     """
-    import contextlib  # noqa: PLC0415
-    import logging  # noqa: PLC0415
-
     import rasterio  # noqa: PLC0415
-    from rasterio.enums import Resampling  # noqa: PLC0415
-    from rasterio.transform import from_gcps  # noqa: PLC0415
-    from rasterio.vrt import WarpedVRT  # noqa: PLC0415
     from rio_tiler.io import COGReader  # noqa: PLC0415
 
     try:
-        with rasterio.Env():
-            with contextlib.ExitStack() as stack:
-                src = stack.enter_context(rasterio.open(fp))
-                gcps, gcp_crs = src.gcps
-                if gcps:
-                    dataset = stack.enter_context(
-                        WarpedVRT(src, src_crs=gcp_crs, src_transform=from_gcps(gcps),
-                                  crs=dst_crs, resampling=Resampling.bilinear, add_alpha=True)
-                    )
-                else:
-                    dataset = src
-                reader_kwargs = {"tms": tms} if tms is not None else {}
-                cog = stack.enter_context(COGReader(fp, dataset=dataset, **reader_kwargs))
+        with rasterio.Env(), rasterio.open(fp) as src:
+            if src.gcps[0]:
+                return _warp_gcp_scene(fp, src, dst_crs, bounds, width, height)
+            reader_kwargs = {"tms": tms} if tms is not None else {}
+            with COGReader(fp, dataset=src, **reader_kwargs) as cog:
                 return read(cog)
     except (OSError, rasterio.errors.RasterioIOError):
         logging.getLogger(__name__).warning("File not found, skipping: %s", fp)
         return None
+
+
+# A scene may be read at an overview whose pixels are at most this much larger than the pixels asked for.
+_OVERVIEW_TOLERANCE = 1.1
+
+
+def _warp_gcp_scene(fp: str, src, dst_crs, bounds, width: int, height: int):
+    """Warp the part of a scene that is georeferenced by ground control points onto a grid, in one step.
+
+    `src` is the opened scene. It is read at the overview that fits the pixel size of the grid
+    and warped once, with a thin plate spline through the control points: a warped view of the
+    whole scene would let GDAL pick the overview too, but takes several times longer.
+    Returns None when the grid is outside the scene.
+    """
+    import rasterio  # noqa: PLC0415
+    from affine import Affine  # noqa: PLC0415
+    from rasterio.enums import Resampling  # noqa: PLC0415
+    from rasterio.warp import reproject  # noqa: PLC0415
+    from rasterio.warp import transform as transform_points  # noqa: PLC0415
+
+    gcps, gcp_crs = src.gcps
+    left, bottom, right, top = bounds
+    xs, ys = transform_points(gcp_crs, dst_crs, [gcp.x for gcp in gcps], [gcp.y for gcp in gcps])
+    xs, ys = np.asarray(xs), np.asarray(ys)
+    inside = np.isfinite(xs) & np.isfinite(ys)
+    if not inside.any() or xs[inside].max() < left or xs[inside].min() > right \
+            or ys[inside].max() < bottom or ys[inside].min() > top:
+        return None
+
+    pixel_size = max((right - left) / width, (top - bottom) / height)
+    level = _overview_level(src, _scene_pixel_size(gcps, xs, ys), pixel_size)
+    grid = Affine((right - left) / width, 0, left, 0, -(top - bottom) / height, top)
+    with contextlib.ExitStack() as stack:
+        if level is not None:
+            src = stack.enter_context(rasterio.open(fp, overview_level=level))
+        warped = np.zeros((src.count + 1, height, width), dtype=src.dtypes[0])
+        reproject(rasterio.band(src, list(src.indexes)), warped, gcps=src.gcps[0], src_crs=gcp_crs, tps=True,
+                  dst_transform=grid, dst_crs=dst_crs, dst_alpha=src.count + 1, resampling=Resampling.bilinear)
+    no_data = warped[-1] == 0
+    if no_data.all():
+        return None
+    mask = np.broadcast_to(no_data, warped[:-1].shape)
+    return ImageData(np.ma.MaskedArray(warped[:-1], mask=mask.copy()), crs=dst_crs, bounds=(left, bottom, right, top))
+
+
+def _scene_pixel_size(gcps, xs, ys) -> float:
+    """Estimate the size of the pixels of a scene, in the units of the control points given as `xs`, `ys`."""
+    cols = np.array([gcp.col for gcp in gcps])
+    rows = np.array([gcp.row for gcp in gcps])
+    pixels = np.hypot(np.diff(cols), np.diff(rows))
+    distances = np.hypot(np.diff(xs), np.diff(ys))
+    usable = (pixels > 0) & np.isfinite(distances)
+    if not usable.any():
+        return 0.0
+    return float(np.median(distances[usable] / pixels[usable]))
+
+
+def _overview_level(src, scene_pixel_size: float, pixel_size: float) -> int | None:
+    """Pick the coarsest overview of `src` whose pixels are not larger than the pixels asked for, None for full size."""
+    level = None
+    for number, factor in enumerate(src.overviews(1)):
+        if scene_pixel_size * factor <= pixel_size * _OVERVIEW_TOLERANCE:
+            level = number
+    return level
 
 
 async def encode_image(image_data: ImageData, fmt: str) -> bytes:
@@ -230,11 +289,13 @@ async def encode_image(image_data: ImageData, fmt: str) -> bytes:
     """
     render_kwargs = {"img_format": fmt} if fmt != "PNG" else {"img_format": "PNG", "zlevel": 1}
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, functools.partial(image_data.render, **render_kwargs))
+    with timings.stage("encode"):
+        return await loop.run_in_executor(None, functools.partial(image_data.render, **render_kwargs))
 
 
+@functools.lru_cache(maxsize=32)
 def empty_image(width: int, height: int, img_format: str) -> bytes:
-    """Return a fully transparent image in the requested format."""
+    """Return a fully transparent image in the requested format; it is made once and kept."""
     if img_format == "PNG":
         return _empty_png(width, height)
     mask = np.ones((1, height, width), dtype=bool)

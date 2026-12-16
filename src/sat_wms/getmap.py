@@ -13,6 +13,8 @@ from fastapi import Response
 from rasterio.crs import CRS
 from rio_tiler.models import ImageData
 
+from sat_wms import timings
+from sat_wms.catalogue import Catalogue
 from sat_wms.config import config, get_supported_crs
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
@@ -67,7 +69,7 @@ class WmsParams:
 
 
 async def generate_map(
-    mda, params: dict, duration: timedelta, *,
+    mda: Catalogue, params: dict, duration: timedelta, *,
     options: RenderOptions = DEFAULT_RENDER_OPTIONS, range_header: str | None = None, client_gone=None,
 ) -> Response:
     """Handle a WMS GetMap request.
@@ -75,7 +77,7 @@ async def generate_map(
     `client_gone` is an async callable telling whether the client has closed the connection
     (e.g. ``request.is_disconnected``): rendering is skipped or abandoned once it has.
     """
-    wms = _parse_params(params)
+    wms = parse_wms_params(params)
     if options.force_webp:
         wms = dataclasses.replace(wms, fmt="WEBP")
     try:
@@ -83,11 +85,13 @@ async def generate_map(
     except ValueError as exc:
         raise WmsRequestError(str(exc)) from exc
 
-    latest, assets = await asyncio.gather(
-        mda.get_latest_time(wms.layer_name),
-        mda.get_map_assets(wms.layer_name, list(wms.bbox), start_dt, end_dt, src_srid=wms.srid),
-    )
+    with timings.stage("catalogue"):
+        latest, assets = await asyncio.gather(
+            mda.get_latest_time(wms.layer_name),
+            mda.get_map_assets(wms.layer_name, list(wms.bbox), start_dt, end_dt, src_srid=wms.srid),
+        )
     assets = allowed_assets(assets)
+    timings.note("scenes", len(assets))
 
     headers = {"Cache-Control": cache_control(latest, end_dt, options.interval_min,
                                               stepped=config.get("timestep_mode") == "stepped")}
@@ -114,7 +118,7 @@ async def generate_map(
     return Response(content=image, media_type=media_type, headers=headers)
 
 
-def _parse_params(params: dict) -> WmsParams:
+def parse_wms_params(params: dict) -> WmsParams:
     """Parse and validate raw WMS query parameters.
 
     Raises:
@@ -182,19 +186,24 @@ async def _read_and_composite(assets, wms, client_gone=None):
     canvas = None
     gaps = None
     dst_crs_obj = CRS.from_authority(*wms.crs.split(":"))
+    read_scenes = 0
 
     for number, batch in enumerate(_read_batches(assets, wms)):
         if number:
             await ensure_wanted(client_gone)
-        images = await asyncio.gather(*(_read(filename, sub_bbox, wms.crs, col_max - col_min, row_max - row_min)
-                                        for filename, sub_bbox, col_min, row_min, col_max, row_max in batch))
-        for img, (_, _, col_min, row_min, col_max, row_max) in zip(images, batch, strict=True):
-            if img is None:
-                continue
-            if canvas is None:
-                canvas = np.zeros((img.array.shape[0], wms.height, wms.width), dtype=img.array.dtype)
-                gaps = np.ones((wms.height, wms.width), dtype=bool)
-            _merge_sub(canvas, gaps, img, col_min, row_min, col_max, row_max)
+        with timings.stage("read"):
+            images = await asyncio.gather(*(_read(filename, sub_bbox, wms.crs, col_max - col_min, row_max - row_min)
+                                            for filename, sub_bbox, col_min, row_min, col_max, row_max in batch))
+        read_scenes += len(batch)
+        timings.note("read_scenes", read_scenes)
+        with timings.stage("composite"):
+            for img, (_, _, col_min, row_min, col_max, row_max) in zip(images, batch, strict=True):
+                if img is None:
+                    continue
+                if canvas is None:
+                    canvas = np.zeros((img.array.shape[0], wms.height, wms.width), dtype=img.array.dtype)
+                    gaps = np.ones((wms.height, wms.width), dtype=bool)
+                _merge_sub(canvas, gaps, img, col_min, row_min, col_max, row_max)
         del images
         if gaps is not None and not np.any(gaps):
             break
@@ -284,7 +293,7 @@ async def _read_one_uncached(fp: str, bbox: tuple, dst_crs: str, width: int, hei
 def _read_one_sync(fp: str, bbox: tuple, dst_crs: str, width: int, height: int):
     """Read a GeoTIFF window into an ImageData (runs in a thread). Returns None if file is missing."""
     dst = CRS.from_authority(*dst_crs.split(":"))
-    return read_cog(fp, dst, lambda cog: cog.part(
+    return read_cog(fp, dst, bbox, width, height, lambda cog: cog.part(
         bbox, bounds_crs=dst, dst_crs=dst, width=width, height=height, resampling_method="bilinear",
     ))
 
