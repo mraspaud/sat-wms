@@ -71,8 +71,10 @@ class MongoMetadataRepository:
 
         Narrowed to the footprints in a projection, to a layer, and to a time window, when these are given.
         """
+        # That the uri is a string is asked in a way no index answers: the database would otherwise
+        # weigh an index on the uri, which every document has, against the one on the footprints.
         query = {"footprint.crs": projection if projection is not None else {"$type": "string"},
-                 "uri": {"$type": "string"}}
+                 "$expr": {"$eq": [{"$type": "$uri"}, "string"]}}
         if layer_name is not None:
             query["productname"] = layer_name
         if start_dt is not None:

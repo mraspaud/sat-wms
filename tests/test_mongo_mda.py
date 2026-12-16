@@ -408,3 +408,58 @@ async def test_a_layer_with_footprints_in_two_projections_uses_that_of_its_newes
     assert len(warnings) == 1
     assert "EPSG:3575" in warnings[0]
     assert "EPSG:3031" in warnings[0]
+
+
+_QUERY_PARTS = ("find", "aggregate", "distinct", "filter", "sort", "projection", "limit", "pipeline", "key", "query",
+                "cursor")
+
+
+async def _indexes_the_database_weighs(products, queries):
+    """Run catalogue queries and return the names of the indexes the database considered for them."""
+    database = products.database
+    await database.command("profile", 2)
+    try:
+        await queries()
+    finally:
+        await database.command("profile", 0)
+    weighed = set()
+    async for entry in database["system.profile"].find({"ns": products.full_name}):
+        command = {part: entry["command"][part] for part in _QUERY_PARTS if part in entry["command"]}
+        if next(iter(command), None) not in ("find", "aggregate", "distinct"):
+            continue
+        plans = await database.command("explain", command, verbosity="allPlansExecution")
+        weighed.update(_index_names(plans))
+    return weighed
+
+
+def _index_names(plans):
+    if isinstance(plans, dict):
+        for key, value in plans.items():
+            if key == "indexName":
+                yield value
+            else:
+                yield from _index_names(value)
+    elif isinstance(plans, list):
+        for plan in plans:
+            yield from _index_names(plan)
+
+
+@pytest.mark.asyncio
+async def test_an_index_on_the_uri_is_never_weighed_against_that_on_the_footprints(products):
+    """Recorders index the uri of every file: walking that index means reading the whole collection."""
+    await products.insert_many(
+        [make_document(uri=f"/data/{number}.tiff") for number in range(5)]
+        + [{"uri": f"/data/other{number}.nc", "productname": "other", "start_time": datetime(2026, 12, 9, 16)}
+           for number in range(50)])
+    await products.create_index([("uri", 1)])
+    await products.create_index([("footprint.crs", 1), ("productname", 1), ("start_time", -1)])
+    mda = MongoMetadataRepository(products)
+
+    async def queries():
+        assert len(await mda.get_layers()) == 1
+        assert await mda.get_latest_time("sar-ice-log") is not None
+        assert len(await mda.get_map_assets("sar-ice-log", [0, 0, 50_000, 50_000], *WINDOW, src_srid=3575)) == 5
+        assert await mda.get_scene_at("sar-ice-log", 10.0, 10.0, *WINDOW, src_srid=3575) is not None
+
+    weighed = await _indexes_the_database_weighs(products, queries)
+    assert weighed == {"footprint.crs_1_productname_1_start_time_-1"}
