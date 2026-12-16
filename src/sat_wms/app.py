@@ -11,6 +11,7 @@ from sat_wms import timings
 from sat_wms.capabilities import generate_capabilities
 from sat_wms.config import config, get_allowed_durations, get_cors_allow_origins, get_supported_crs
 from sat_wms.local_mda import make_mda
+from sat_wms.logs import configure_logging
 from sat_wms.rendering import RenderOptions, format_from_params
 from sat_wms.time_utils import parse_duration
 from sat_wms.tms_registry import build_registry
@@ -23,6 +24,7 @@ logger = logging.getLogger("sat_wms.access")
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialise shared resources (MDA, connection pool) on startup."""
+    configure_logging()
     build_registry(get_supported_crs())
     conn_str = config.get("database_url")
     if conn_str.endswith(".csv"):

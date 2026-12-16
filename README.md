@@ -202,6 +202,7 @@ All settings are read from environment variables at startup with the prefix `SAT
 | `SAT_WMS_EMPTY_NO_CONTENT` | `false` | Return HTTP 204 instead of a transparent tile when no data is available |
 | `SAT_WMS_WMTS_MAX_ZOOM` | `9` | Maximum zoom level advertised and served by WMTS |
 | `SAT_WMS_TILE_CACHE_ENTRIES` | `128` | Number of COG tile reads to keep in memory (~1 MB each, so `1024` ≈ 1 GB) |
+| `SAT_WMS_LOG_LEVEL` | `info` | Level of the server's own log (see [Request log](#request-log)) |
 | `SAT_WMS_TILE_CACHE_DIR` | *(disabled)* | Directory for the **disk tile cache** (see [Disk tile cache](#disk-tile-cache)). Leave empty to disable. |
 | `SAT_WMS_TILE_CACHE_TTL_DAYS` | `7` | Disk cache TTL in days — tiles older than this are evicted on next access |
 | `SAT_WMS_TIMESTEP_MODE` | `interval` | `interval` = fixed-width time buckets (VIIRS-style); `stepped` = discrete "latest + N historical snapshots" (SAR-style) |
@@ -266,6 +267,34 @@ export SAT_WMS_MAX_WAITING_RENDERS="200"          # shed load instead of queuein
 
 Requests with a malformed `TIME` or `BBOX`, an unsupported `CRS` or an oversized image get a 400. A `BBOX` may be as
 wide as a client likes: only non-finite values are refused.
+
+## Request log
+
+The server writes one line per request to standard error, with the UTC time, the status, the total time and where
+that time went:
+
+```
+2026-12-16T10:31:51Z INFO sat_wms.access GET http://host/48h/wmts/sar-ice/NorthPolarLAEAEurope/5/22/16?TIME=... 200 412ms catalogue=4ms wait=0ms read=350ms composite=21ms encode=35ms scenes=9 read_scenes=7 cache=miss
+```
+
+| Word | Meaning |
+|---|---|
+| `catalogue` | Time of the catalogue queries |
+| `wait` | Time spent waiting for a free render slot |
+| `read` | Time spent reading the scenes (reads served from the in-memory cache are near zero) |
+| `composite` | Time spent merging the scenes into one image |
+| `encode` | Time spent encoding the image |
+| `scenes` | Scenes the catalogue found for the request |
+| `read_scenes` | Scenes actually read: reading stops once the image has no gaps left |
+| `cache` | `hit` or `miss` of the disk tile cache, when it is enabled |
+
+A stage the request did not go through is left out, so a tile served from the disk cache has no `read` or `encode`.
+The line holds the address of the request and nothing about who made it: no client address, no headers. The
+database URL is never logged.
+
+The log is set up only when nothing else has configured logging (for the `sat_wms` loggers or at the root), so
+uvicorn's `--log-config` still takes precedence. uvicorn's own access log (`"GET ..." 200 OK`, with the client
+address) is separate; turn it off with `--no-access-log` to avoid two lines per request.
 
 ## Testing
 
