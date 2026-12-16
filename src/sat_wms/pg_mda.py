@@ -1,4 +1,6 @@
 """PostGIS-backed metadata repository."""
+import math
+
 from psycopg.rows import dict_row
 
 from sat_wms.config import config
@@ -85,3 +87,24 @@ class PooledMetadataRepository:
                      "bbox_srid": row["bbox_srid"]}
                     for row in rows
                 ]
+
+    async def get_scene_at(self, layer_name, x, y, start_dt, end_dt, src_srid=3575):
+        """Describe the newest scene of the time window whose footprint covers the point, or None."""
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        async with self._pool.connection() as conn:
+            conn.row_factory = dict_row
+            async with conn.cursor() as cur:
+                await cur.execute(f"""
+                    SELECT time
+                    FROM {config["products_table_name"]}
+                    WHERE product_name = %(layer_name)s
+                      AND time >= %(start_dt)s
+                      AND time <= %(end_dt)s
+                      AND ST_Intersects(geom, ST_Transform(ST_SetSRID(ST_MakePoint(%(x)s, %(y)s), %(srid)s), 3575))
+                    ORDER BY time DESC
+                    LIMIT 1;
+                """, {"layer_name": layer_name, "start_dt": start_dt, "end_dt": end_dt, "x": x, "y": y,
+                      "srid": src_srid})
+                row = await cur.fetchone()
+                return {"time": row["time"]} if row else None
