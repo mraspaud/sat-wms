@@ -398,7 +398,12 @@ Sentinel-1 IW granules need to be in Cloud-Optimized GeoTIFF format with a prope
 
 ### GCP-only files (automatic handling)
 
-sat-wms automatically handles COGs that carry **GCPs in EPSG:4326** and no affine transform (the native output of many SAR processors).  At read time, `_read_tile` and `_read_one` detect GCPs and pre-wrap the file in a `WarpedVRT` targeting the serving CRS (EPSG:3575 for WMTS, the requested CRS for WMS GetMap) before passing it to `rio-tiler`.  This ensures GDAL selects overviews in metres rather than degrees, preventing pixelation that would otherwise worsen at high latitudes.
+sat-wms automatically handles COGs that carry **GCPs in EPSG:4326** and no affine transform (the native output of many SAR processors).
+
+- **WMTS tiles:** the tile is warped straight from the file, with a thin plate spline through the GCPs, from the overview whose pixels fit those of the tile (the coarsest one that is at most 10 % coarser than the tile).
+- **WMS GetMap:** the file is pre-wrapped in a `WarpedVRT` targeting the requested CRS before it is passed to `rio-tiler`, so that GDAL selects overviews in metres rather than degrees, which prevents pixelation at high latitudes.
+
+Both give the same image; the one-step read of the tiles is several times faster.
 
 No configuration is needed.  Files with a conventional affine CRS are passed through unchanged.
 
