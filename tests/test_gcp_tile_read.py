@@ -10,7 +10,6 @@ from pyproj import Transformer
 from rasterio.control import GroundControlPoint
 from rasterio.crs import CRS
 
-from sat_wms.rendering import read_cog
 from sat_wms.tms_registry import build_registry, get_by_name
 from sat_wms.wmts import _read_tile, _read_tile_sync
 
@@ -86,7 +85,17 @@ def _read(scene, tile):
 
 def _two_step(scene, tms, tile):
     """The earlier way of reading: a warped view of the whole scene, cut by the tile reader."""
-    return read_cog(scene, tms.crs, lambda cog: cog.tile(tile.x, tile.y, tile.z, resampling_method="bilinear"), tms=tms)
+    from rasterio.enums import Resampling
+    from rasterio.transform import from_gcps
+    from rasterio.vrt import WarpedVRT
+    from rio_tiler.io import COGReader
+
+    with rasterio.open(scene) as src:
+        gcps, gcp_crs = src.gcps
+        with WarpedVRT(src, src_crs=gcp_crs, src_transform=from_gcps(gcps), crs=tms.crs,
+                       resampling=Resampling.bilinear, add_alpha=True) as view:
+            with COGReader(scene, dataset=view, tms=tms) as cog:
+                return cog.tile(tile.x, tile.y, tile.z, resampling_method="bilinear")
 
 
 def test_the_scene_is_put_where_its_control_points_say(tms, scene):

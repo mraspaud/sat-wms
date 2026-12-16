@@ -99,6 +99,7 @@ async def render_slot(client_gone=None):
     finally:
         RENDER_SEM.release()
 
+
 TILE_FORMATS: dict[str, str] = {"image/png": "PNG", "image/webp": "WEBP"}
 MEDIA_TYPES: dict[str, str] = {"PNG": "image/png", "WEBP": "image/webp"}
 
@@ -135,6 +136,7 @@ DEFAULT_RENDER_OPTIONS = RenderOptions()
 # extension that stands for each in the REST address of a tile's feature info.
 INFO_EXTENSIONS = {"json": "application/json", "html": "text/html", "txt": "text/plain"}
 INFO_FORMATS = tuple(INFO_EXTENSIONS.values())
+
 
 def format_from_params(params: dict) -> str:
     """Resolve the requested image FORMAT to an internal format name, defaulting to PNG."""
@@ -189,17 +191,43 @@ def _is_under(filename: str, roots: list[str]) -> bool:
     return any(os.path.commonpath([resolved, root]) == root for root in roots)
 
 
+def read_cog(fp: str, dst_crs, bounds, width: int, height: int, read, *, tms=None):
+    """Open a scene and read a grid of it, returning None if the file is missing on disk.
+
+    The grid is `width` × `height` pixels over `bounds` (left, bottom, right, top) in `dst_crs`.
+    A scene with a CRS is read by `read(cog)`, the caller's way of reading that grid from a
+    COGReader (e.g. ``cog.part(...)`` or ``cog.tile(...)``), which may itself return None for
+    out-of-bounds reads; when `tms` is given it is forwarded to COGReader. A scene georeferenced
+    by ground control points (e.g. a SAR granule in satellite projection) is warped onto the grid.
+
+    Imports are local so this stays cheap to import and so the thread-pool callers
+    (and test monkeypatches of rasterio/rio_tiler) resolve the real objects at call time.
+    """
+    import rasterio  # noqa: PLC0415
+    from rio_tiler.io import COGReader  # noqa: PLC0415
+
+    try:
+        with rasterio.Env(), rasterio.open(fp) as src:
+            if src.gcps[0]:
+                return _warp_gcp_scene(fp, src, dst_crs, bounds, width, height)
+            reader_kwargs = {"tms": tms} if tms is not None else {}
+            with COGReader(fp, dataset=src, **reader_kwargs) as cog:
+                return read(cog)
+    except (OSError, rasterio.errors.RasterioIOError):
+        logging.getLogger(__name__).warning("File not found, skipping: %s", fp)
+        return None
+
+
 # A scene may be read at an overview whose pixels are at most this much larger than the pixels asked for.
 _OVERVIEW_TOLERANCE = 1.1
 
 
-def read_gcp_part(fp: str, src, dst_crs, bounds, width: int, height: int):
+def _warp_gcp_scene(fp: str, src, dst_crs, bounds, width: int, height: int):
     """Warp the part of a scene that is georeferenced by ground control points onto a grid, in one step.
 
-    `src` is the opened scene and `bounds` (left, bottom, right, top) the extent of the grid of
-    `width` × `height` pixels in `dst_crs`. The scene is read at the overview that fits the pixel
-    size of the grid and warped once, with a thin plate spline through the control points. This
-    gives the same image as reading through a warped view of the whole scene, several times faster.
+    `src` is the opened scene. It is read at the overview that fits the pixel size of the grid
+    and warped once, with a thin plate spline through the control points: a warped view of the
+    whole scene would let GDAL pick the overview too, but takes several times longer.
     Returns None when the grid is outside the scene.
     """
     import rasterio  # noqa: PLC0415
@@ -252,50 +280,6 @@ def _overview_level(src, scene_pixel_size: float, pixel_size: float) -> int | No
         if scene_pixel_size * factor <= pixel_size * _OVERVIEW_TOLERANCE:
             level = number
     return level
-
-
-def read_cog(fp: str, dst_crs, read, *, tms=None, gcp_read=None):
-    """Open a COG and apply `read(cog)`, returning None if the file is missing on disk.
-
-    Rasters carrying GCPs (e.g. raw SAR granules) are pre-wrapped in a WarpedVRT
-    targeting `dst_crs` so GDAL overview selection operates in the destination CRS's
-    units. `read` is the caller's read strategy (e.g. ``cog.part(...)`` or
-    ``cog.tile(...)``) and may itself return None for out-of-bounds reads. When `tms`
-    is given it is forwarded to COGReader; otherwise COGReader keeps its own default.
-    When `gcp_read` is given, rasters carrying GCPs are read with ``gcp_read(src)`` instead,
-    without the WarpedVRT.
-
-    Imports are local so this stays cheap to import and so the thread-pool callers
-    (and test monkeypatches of rasterio/rio_tiler) resolve the real objects at call time.
-    """
-    import logging  # noqa: PLC0415
-
-    import rasterio  # noqa: PLC0415
-    from rasterio.enums import Resampling  # noqa: PLC0415
-    from rasterio.transform import from_gcps  # noqa: PLC0415
-    from rasterio.vrt import WarpedVRT  # noqa: PLC0415
-    from rio_tiler.io import COGReader  # noqa: PLC0415
-
-    try:
-        with rasterio.Env():
-            with contextlib.ExitStack() as stack:
-                src = stack.enter_context(rasterio.open(fp))
-                gcps, gcp_crs = src.gcps
-                if gcps and gcp_read is not None:
-                    return gcp_read(src)
-                if gcps:
-                    dataset = stack.enter_context(
-                        WarpedVRT(src, src_crs=gcp_crs, src_transform=from_gcps(gcps),
-                                  crs=dst_crs, resampling=Resampling.bilinear, add_alpha=True)
-                    )
-                else:
-                    dataset = src
-                reader_kwargs = {"tms": tms} if tms is not None else {}
-                cog = stack.enter_context(COGReader(fp, dataset=dataset, **reader_kwargs))
-                return read(cog)
-    except (OSError, rasterio.errors.RasterioIOError):
-        logging.getLogger(__name__).warning("File not found, skipping: %s", fp)
-        return None
 
 
 async def encode_image(image_data: ImageData, fmt: str) -> bytes:

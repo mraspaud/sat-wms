@@ -292,7 +292,7 @@ async def _read_one_uncached(fp: str, bbox: tuple, dst_crs: str, width: int, hei
 def _read_one_sync(fp: str, bbox: tuple, dst_crs: str, width: int, height: int):
     """Read a GeoTIFF window into an ImageData (runs in a thread). Returns None if file is missing."""
     dst = CRS.from_authority(*dst_crs.split(":"))
-    return read_cog(fp, dst, lambda cog: cog.part(
+    return read_cog(fp, dst, bbox, width, height, lambda cog: cog.part(
         bbox, bounds_crs=dst, dst_crs=dst, width=width, height=height, resampling_method="bilinear",
     ))
 
