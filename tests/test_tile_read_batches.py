@@ -39,7 +39,6 @@ async def test_reading_stops_after_the_first_few_scenes_when_they_fill_the_tile(
     with config.set(tile_read_batch_size=4):
         _, read = await _composite_tiles(paths, TILE)
     assert scenes["read"] == paths[:4]
-    assert read == 4
 
 
 @pytest.mark.asyncio

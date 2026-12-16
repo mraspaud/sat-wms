@@ -246,3 +246,14 @@ def test_the_tile_address_passes_the_fingerprint_of_the_browser_on(local_mda):
     key_value = ("/6h/wmts/?SERVICE=WMTS&REQUEST=GetTile&LAYER=true_color_day&TILEMATRIXSET=NorthPolarLAEAEurope"
                  "&TILEMATRIX=3&TILEROW=4&TILECOL=3&FORMAT=image/png&TIME=2026-03-24T06:00:00Z")
     assert wmts_client.get(key_value, headers={"If-None-Match": first.headers["etag"]}).status_code == 304
+
+
+@pytest.mark.asyncio
+async def test_a_tile_is_kept_under_the_scenes_that_fill_it_however_many_are_read_at_a_time(catalogue):
+    with config.set(tile_read_batch_size=4):
+        catalogue.show("full_new", "full_old", "full_older")
+        first = await _tile(catalogue)
+        catalogue.show("full_new", "full_other")
+        again = await _tile(catalogue)
+    assert catalogue.read == []
+    assert again.body == first.body

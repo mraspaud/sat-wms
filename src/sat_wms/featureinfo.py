@@ -14,7 +14,7 @@ from sat_wms import timings
 from sat_wms.getmap import WmsRequestError, _parse_params
 from sat_wms.rendering import INFO_EXTENSIONS, INFO_FORMATS  # noqa: F401 - INFO_EXTENSIONS is used by the app
 from sat_wms.time_utils import parse_time_window
-from sat_wms.wmts import TileCoord, _ows_exception, _validate_tile
+from sat_wms.wmts import TileCoord, ows_exception, validate_tile
 from sat_wms.xml_templates import TEMPLATES
 
 # The answer changes when a newer scene arrives over the point.
@@ -54,24 +54,24 @@ async def generate_tile_feature_info(
 
     Mistakes in the request are answered with an OWS exception report.
     """
-    tms, error = _validate_tile(tile, max_zoom)
+    tms, error = validate_tile(tile, max_zoom)
     if error is not None:
         return error
     info_format = info_format or INFO_FORMATS[0]
     if info_format not in INFO_FORMATS:
-        return _ows_exception(f"InfoFormat must be one of {', '.join(INFO_FORMATS)}.", "InvalidParameterValue")
+        return ows_exception(f"InfoFormat must be one of {', '.join(INFO_FORMATS)}.", "InvalidParameterValue")
     try:
         column, row = int(pixel[0]), int(pixel[1])
     except (TypeError, ValueError):
-        return _ows_exception("I and J must be the column and row of a pixel of the tile.", "InvalidParameterValue")
+        return ows_exception("I and J must be the column and row of a pixel of the tile.", "InvalidParameterValue")
     matrix = tms.matrix(tile.z)
     if not (0 <= column < matrix.tileWidth and 0 <= row < matrix.tileHeight):
-        return _ows_exception(f"I and J must be within the {matrix.tileWidth} columns by {matrix.tileHeight} rows "
+        return ows_exception(f"I and J must be within the {matrix.tileWidth} columns by {matrix.tileHeight} rows "
                               "of a tile.", "PointIJOutOfRange")
     try:
         window = parse_time_window(time_str, duration)
     except ValueError as exc:
-        return _ows_exception(str(exc), "InvalidParameterValue")
+        return ows_exception(str(exc), "InvalidParameterValue")
 
     bounds = tms.xy_bounds(morecantile.Tile(tile.x, tile.y, tile.z))
     point = (bounds.left + (column + 0.5) / matrix.tileWidth * (bounds.right - bounds.left),

@@ -177,7 +177,7 @@ async def generate_tile(
     `if_none_match` is the If-None-Match header of the request: a client that already has the
     tile, as told by its ETag, gets a 304 without the image.
     """
-    tms, error = _validate_tile(tile, options.wmts_max_zoom)
+    tms, error = validate_tile(tile, options.wmts_max_zoom)
     if error is not None:
         return error
 
@@ -189,13 +189,8 @@ async def generate_tile(
     try:
         start_dt, end_dt = parse_time_window(time_str, duration)
     except ValueError as exc:
-        return _ows_exception(str(exc), "InvalidParameterValue")
+        return ows_exception(str(exc), "InvalidParameterValue")
 
-    tile_cache = TileCache(
-        cache_dir=config.get("tile_cache_dir"),
-        ttl_days=int(config.get("tile_cache_ttl_days")),
-        max_size_mb=int(config.get("tile_cache_max_size_mb")),
-    )
     bounds = tms.xy_bounds(morecantile.Tile(tile.x, tile.y, tile.z))
     bbox_list = [bounds.left, bounds.bottom, bounds.right, bounds.top]
 
@@ -208,90 +203,114 @@ async def generate_tile(
         return range_probe_response(bool(assets), media_type, headers)
 
     if not assets:
-        headers["ETag"] = _etag(_EMPTY_KEY, ext)
-        return _existing_tile([_EMPTY_KEY], ext, if_none_match, lambda key: None, media_type, headers) \
-            or _empty_response(fmt, media_type, headers, options.empty_no_content)
+        return _no_scenes_response(fmt, media_type, headers, options.empty_no_content, if_none_match)
 
-    def stored(key: str) -> bytes | None:
-        return tile_cache.get(layer, tile.tms_id, tile.z, tile.y, tile.x, key, ext)
-
-    existing = _existing_tile(keys, ext, if_none_match, stored, media_type, headers)
+    copies = _TileCopies(layer, tile, ext, keys)
+    existing = _existing_copy(copies, if_none_match, media_type, headers)
     if existing is not None:
         return existing
 
     try:
         async with render_slot(client_gone):
-            image, used = await _render_tile_image([a["filename"] for a in assets], tile, fmt)
+            image, filled_by = await _render_tile_image([a["filename"] for a in assets], tile, fmt)
     except RenderRefusedError as refused:
         return refused.response
 
     if image is None:
         return _empty_response(fmt, media_type, headers, options.empty_no_content)
 
-    # A tile without gaps depends on the scenes it was drawn from only; one with gaps on there being no others.
-    key = keys[used - 1] if used is not None else keys[-1]
-    tile_cache.put(layer, tile.tms_id, tile.z, tile.y, tile.x, key, ext, image)
-    headers["ETag"] = _etag(key, ext)
+    headers["ETag"] = copies.keep(image, filled_by)
     return Response(content=image, media_type=media_type, headers=headers)
 
 
-_EMPTY_KEY = "empty"
-
-
-def _existing_tile(keys: list[str], ext: str, if_none_match, stored, media_type: str, headers: dict) -> Response | None:
-    """Answer with the tile the client already has (a 304) or with the one in the disk cache, if there is one.
-
-    A tile is stored under the scenes it was drawn from, which are the first of the list: the
-    keys are those of a tile drawn from the newest scene, from the newest two, and so on.
-    """
-    known = _has_tile(if_none_match, keys, ext)
-    if known is not None:
-        headers["ETag"] = _etag(known, ext)
-        return Response(status_code=304, headers=headers)
-    for key in keys:
-        cached = stored(key)
-        if cached is not None:
-            timings.note("cache", "hit")
-            headers["ETag"] = _etag(key, ext)
-            return Response(content=cached, media_type=media_type, headers=headers)
-    if config.get("tile_cache_dir") and keys != [_EMPTY_KEY]:
+def _existing_copy(copies: "_TileCopies", if_none_match: str | None, media_type: str, headers: dict) -> Response | None:
+    """Answer with the copy of the tile the client has (a 304) or with the one on disk, if there is one."""
+    held = _held_etag(if_none_match, copies.etags)
+    if held:
+        return Response(status_code=304, headers=headers | {"ETag": held})
+    found = copies.find()
+    if found is not None:
+        timings.note("cache", "hit")
+        image, etag = found
+        return Response(content=image, media_type=media_type, headers=headers | {"ETag": etag})
+    if copies.kept_on_disk:
         timings.note("cache", "miss")
     return None
 
 
+class _TileCopies:
+    """The copies of one tile in the disk cache, and the ETags browsers know them by.
+
+    A tile is kept under the scenes it was drawn from, which are the first of the scenes over
+    it: `keys` holds the key of a tile filled by the newest scene, by the newest two, and so on,
+    and last the key of a tile that all the scenes together leave gaps in (see `_assets_on_disk`).
+    """
+
+    def __init__(self, layer: str, tile: TileCoord, ext: str, keys: list[str]):
+        """Set up for the tile of `layer` in the format `ext`, given the keys it can be kept under."""
+        self._cache = TileCache(
+            cache_dir=config.get("tile_cache_dir"),
+            ttl_days=int(config.get("tile_cache_ttl_days")),
+            max_size_mb=int(config.get("tile_cache_max_size_mb")),
+        )
+        self._address = (layer, tile.tms_id, tile.z, tile.y, tile.x)
+        self._ext = ext
+        self._keys = keys
+        self.kept_on_disk = bool(config.get("tile_cache_dir"))
+
+    @property
+    def etags(self) -> list[str]:
+        """The ETags of the copies the tile can have."""
+        return [_etag(key, self._ext) for key in self._keys]
+
+    def find(self) -> tuple[bytes, str] | None:
+        """Return the copy on disk that is still good, with its ETag, if there is one."""
+        for key in self._keys:
+            image = self._cache.get(*self._address, key, self._ext)
+            if image is not None:
+                return image, _etag(key, self._ext)
+        return None
+
+    def keep(self, image: bytes, filled_by: int | None) -> str:
+        """Keep `image`, which the first `filled_by` scenes fill (None: gaps are left), and return its ETag."""
+        key = self._keys[filled_by - 1] if filled_by is not None else self._keys[-1]
+        self._cache.put(*self._address, key, self._ext, image)
+        return _etag(key, self._ext)
+
+
 def _etag(key: str, ext: str) -> str:
-    """Return the ETag of the tile stored under `key` in the format `ext`."""
+    """Return the ETag of the tile kept under `key` in the format `ext`."""
     return f'"{key}-{ext}"'
 
 
-def _has_tile(if_none_match: str | None, keys: list[str], ext: str) -> str | None:
-    """Return the key, among `keys`, of the tile the client says it has in its If-None-Match header, if any."""
+def _held_etag(if_none_match: str | None, etags: list[str]) -> str | None:
+    """Return the one of `etags` that the client says it has in its If-None-Match header, if any."""
     if not if_none_match:
         return None
     held = {etag.strip().removeprefix("W/") for etag in if_none_match.split(",")}
-    return next((key for key in keys if _etag(key, ext) in held), None)
+    return next((etag for etag in etags if etag in held), None)
 
 
-def _validate_tile(tile: TileCoord, max_zoom_cap: int):
+def validate_tile(tile: TileCoord, max_zoom_cap: int):
     """Return (tms, None) if the tile is servable, else (None, an OWS error Response)."""
     tms = get_by_name(tile.tms_id)
     if tms is None:
-        return None, _ows_exception(f"TileMatrixSet {tile.tms_id!r} is not supported.", "InvalidParameterValue")
+        return None, ows_exception(f"TileMatrixSet {tile.tms_id!r} is not supported.", "InvalidParameterValue")
     max_zoom = min(tms.maxzoom, max_zoom_cap)
     if not (tms.minzoom <= tile.z <= max_zoom):
-        return None, _ows_exception(
+        return None, ows_exception(
             f"TileMatrix {tile.z} is out of range [{tms.minzoom}, {max_zoom}].", "TileOutOfRange",
         )
     matrix = tms.matrix(tile.z)
     if not (0 <= tile.y < matrix.matrixHeight and 0 <= tile.x < matrix.matrixWidth):
-        return None, _ows_exception(
+        return None, ows_exception(
             f"TileRow {tile.y} / TileCol {tile.x} is outside the {matrix.matrixHeight} rows by "
             f"{matrix.matrixWidth} columns of TileMatrix {tile.z}.", "TileOutOfRange",
         )
     return tms, None
 
 
-def _ows_exception(msg: str, code: str) -> Response:
+def ows_exception(msg: str, code: str) -> Response:
     """Return an OWS Common 1.1.0 ExceptionReport response (400)."""
     content = TEMPLATES.get_template("ows_exception.xml.j2").render(msg=msg, code=code)
     return Response(content=content, media_type="text/xml", status_code=400)
@@ -299,7 +318,7 @@ def _ows_exception(msg: str, code: str) -> Response:
 
 async def _resolve_assets(
     mda, layer: str, bbox_list: list, src_srid: int, start_dt, end_dt, interval_min: int,
-) -> tuple[dict, list, str]:
+) -> tuple[dict, list, list[str]]:
     """Query the DB for live assets; return (headers, assets, keys).
 
     Always queries the DB so the cache keys reflect the current file set on disk — ensuring
@@ -313,12 +332,12 @@ async def _resolve_assets(
             mda.get_map_assets(layer, bbox_list, start_dt, end_dt, src_srid=src_srid),
         )
     headers = {"Cache-Control": cache_control(latest, end_dt, interval_min, stepped=stepped)}
-    assets, keys = _validate_assets_and_compute_key(allowed_assets(assets))
+    assets, keys = _assets_on_disk(allowed_assets(assets))
     return headers, assets, keys
 
 
-def _validate_assets_and_compute_key(assets: list) -> tuple[list, list[str]]:
-    """Drop assets whose file is missing, and key the cache on (filename, mtime_ns, size).
+def _assets_on_disk(assets: list) -> tuple[list, list[str]]:
+    """Keep the assets whose file is there, and key the cache on (filename, mtime_ns, size).
 
     Returns the assets kept and the cache keys a tile of them can be stored under. For each asset
     there is the key of a tile that the assets up to and including it fill: ``keys[n - 1]`` is
@@ -346,36 +365,46 @@ def _validate_assets_and_compute_key(assets: list) -> tuple[list, list[str]]:
     return kept, keys
 
 
+def _no_scenes_response(
+    fmt: str, media_type: str, headers: dict, empty_no_content: bool, if_none_match: str | None,
+) -> Response:
+    """Answer for a tile no scene is over: the empty tile, which has an ETag of its own."""
+    headers = headers | {"ETag": _etag("empty", fmt.lower())}
+    if _held_etag(if_none_match, [headers["ETag"]]):
+        return Response(status_code=304, headers=headers)
+    return _empty_response(fmt, media_type, headers, empty_no_content)
+
+
 def _empty_response(fmt: str, media_type: str, headers: dict, empty_no_content: bool) -> Response:
     """Return a 204 or transparent-image response for tiles with no renderable data."""
     if empty_no_content:
         return Response(status_code=204, headers=headers)
-    return Response(content=empty_image(256, 256, fmt), media_type=media_type, headers=headers)
+    return Response(content=empty_image(_TILE_SIZE, _TILE_SIZE, fmt), media_type=media_type, headers=headers)
 
 
 async def _render_tile_image(filepaths: list[str], tile: TileCoord, fmt: str) -> tuple[bytes | None, int | None]:
     """Composite granule tiles and encode to the requested format.
 
-    Returns the image, None if all tiles are empty, and how many of the files filled it (see `_composite_tiles`).
+    Returns the image, None if all tiles are empty, and how many of the files fill it (see `_composite_tiles`).
     """
-    result, used = await _composite_tiles(filepaths, tile)
+    result, filled_by = await _composite_tiles(filepaths, tile)
     if result is None:
-        return None, used
-    return await encode_image(result, fmt), used
+        return None, filled_by
+    return await encode_image(result, fmt), filled_by
 
 
 async def _composite_tiles(filepaths: list[str], tile: TileCoord) -> "tuple[ImageData | None, int | None]":
     """Read and composite tiles from filepaths; the image is None if all are out-of-bounds.
 
-    Also returns how many of the files, from the first, were read when they filled the tile: the
-    image depends on those only. It is None when all the files together leave gaps in the tile.
+    Also returns how many of the files, from the first, it takes to fill the tile: the image
+    depends on those only. It is None when all the files together leave gaps in the tile.
 
     The files, newest first, are read `tile_read_batch_size` at a time, and reading stops once the
     tile has no gaps left: in a mosaic of several days most tiles are filled by the newest scenes.
     """
     images = []
     gaps = None
-    used = None
+    filled_by = None
     batch_size = max(1, int(config.get("tile_read_batch_size")))
 
     for start in range(0, len(filepaths), batch_size):
@@ -389,13 +418,14 @@ async def _composite_tiles(filepaths: list[str], tile: TileCoord) -> "tuple[Imag
             if img is not None:
                 no_data = np.all(img.array.mask, axis=0)
                 gaps = no_data if gaps is None else (gaps & no_data)
+            if filled_by is None and gaps is not None and not np.any(gaps):
+                filled_by = len(images)
 
-        if gaps is not None and not np.any(gaps):
-            used = start + len(batch)
+        if filled_by is not None:
             break
 
     with timings.stage("composite"):
-        return composite_images(images), used
+        return composite_images(images), filled_by
 
 
 @alru_cache(maxsize=config.get("tile_cache_entries"), ttl=300)

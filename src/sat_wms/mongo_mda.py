@@ -36,10 +36,22 @@ class MongoMetadataRepository:
         self._collection = collection
         self._footprint_crs = footprint_crs
 
+    def _files(self, layer_name=None, start_dt=None, end_dt=None):
+        """Query for the documents that name a file and have a footprint in the working projection.
+
+        Narrowed to a layer, and to a time window, when these are given.
+        """
+        query = {"footprint.crs": self._footprint_crs, "uri": {"$type": "string"}}
+        if layer_name is not None:
+            query["productname"] = layer_name
+        if start_dt is not None:
+            query["start_time"] = {"$gte": start_dt, "$lte": end_dt}
+        return query
+
     async def get_layers(self):
         """Return layer summaries: name, time extent, spatial extent."""
         pipeline = [
-            {"$match": {"footprint.crs": self._footprint_crs}},
+            {"$match": self._files()},
             {"$group": {
                 "_id": "$productname",
                 "start_time": {"$min": "$start_time"},
@@ -64,7 +76,7 @@ class MongoMetadataRepository:
     async def get_latest_time(self, layer_name):
         """Return the timestamp of the most recent granule for a layer, or None."""
         newest = await self._collection.find_one(
-            {"productname": layer_name, "footprint.crs": self._footprint_crs},
+            self._files(layer_name),
             sort=[("start_time", -1)],
             projection={"start_time": True},
         )
@@ -75,11 +87,7 @@ class MongoMetadataRepository:
         if not all(map(math.isfinite, bbox_list)):
             return []
         request_crs = f"EPSG:{src_srid}"
-        query = {
-            "productname": layer_name,
-            "start_time": {"$gte": start_dt, "$lte": end_dt},
-            "footprint.crs": self._footprint_crs,
-        }
+        query = self._files(layer_name, start_dt, end_dt)
         requested = _reproject_box(bbox_list, request_crs, self._footprint_crs)
         if requested is not None:
             minx, miny, maxx, maxy = requested.bounds
@@ -111,10 +119,7 @@ class MongoMetadataRepository:
             x, y = _transformer(request_crs, self._footprint_crs).transform(x, y)
         if not (math.isfinite(x) and math.isfinite(y)):
             return None
-        query = {
-            "productname": layer_name,
-            "start_time": {"$gte": start_dt, "$lte": end_dt},
-            "footprint.crs": self._footprint_crs,
+        query = self._files(layer_name, start_dt, end_dt) | {
             "footprint.minx": {"$lte": x}, "footprint.maxx": {"$gte": x},
             "footprint.miny": {"$lte": y}, "footprint.maxy": {"$gte": y},
         }

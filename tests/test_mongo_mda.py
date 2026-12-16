@@ -340,3 +340,17 @@ async def test_scene_at_a_point_that_cannot_be_projected_is_none(products):
     await products.insert_one(make_document())
     mda = MongoMetadataRepository(products)
     assert await mda.get_scene_at("sar-ice-log", float("nan"), 0.0, *WHOLE_DAY) is None
+
+
+@pytest.mark.asyncio
+async def test_documents_that_name_no_file_are_left_out(products):
+    nameless = make_document(start_time=datetime(2026, 12, 9, 20, 0))
+    del nameless["uri"]
+    await products.insert_many([make_document(uri="/data/a.tiff", start_time=datetime(2026, 12, 9, 16, 0)), nameless])
+    mda = MongoMetadataRepository(products)
+    window = (datetime(2026, 12, 9), datetime(2026, 12, 10))
+    assets = await mda.get_map_assets("sar-ice-log", [0, 0, 100_000, 100_000], *window)
+    assert [asset["filename"] for asset in assets] == ["/data/a.tiff"]
+    assert await mda.get_latest_time("sar-ice-log") == datetime(2026, 12, 9, 16, 0)
+    assert (await mda.get_scene_at("sar-ice-log", 50_000, 50_000, *window))["time"] == datetime(2026, 12, 9, 16, 0)
+    assert (await mda.get_layers())[0]["end_time"] == datetime(2026, 12, 9, 16, 0)
