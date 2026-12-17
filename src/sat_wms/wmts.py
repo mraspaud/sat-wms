@@ -3,6 +3,8 @@ import asyncio
 import functools
 import hashlib
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -249,6 +251,11 @@ def _existing_copy(copies: "_TileCopies", if_none_match: str | None, media_type:
     return None
 
 
+# Keeps the disk cache within its size limit, one piece of work at a time: its bookkeeping is not
+# made for several threads.
+_CACHE_UPKEEP = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tile-cache-upkeep")
+
+
 class _TileCopies:
     """The copies of one tile in the disk cache, and the ETags browsers know them by.
 
@@ -285,7 +292,10 @@ class _TileCopies:
     def keep(self, image: bytes, filled_by: int | None) -> str:
         """Keep `image`, which the first `filled_by` scenes fill (None: gaps are left), and return its ETag."""
         key = self._keys[filled_by - 1] if filled_by is not None else self._keys[-1]
-        self._cache.put(*self._address, key, self._ext, image)
+        if self._cache.write(*self._address, key, self._ext, image):
+            # Apart from the requests: measuring a large cache takes seconds, and nothing else would
+            # be served meanwhile.
+            _CACHE_UPKEEP.submit(self._cache.keep_within_limit, len(image), time.monotonic())
         return _etag(key, self._ext)
 
 

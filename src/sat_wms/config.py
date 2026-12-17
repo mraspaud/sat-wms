@@ -37,6 +37,9 @@ config = Config("sat_wms", defaults=[{
     "snapshot_count": 7,
     "layer_name_prefix": "",
     "max_map_pixels": 8192,
+    # Make maps (WMS GetMap) of the tiles of the tile service where they suit, instead of reading
+    # the scenes: maps and tiles then share the tile cache. Needs tile_cache_dir to be of use.
+    "getmap_from_tiles": False,
     # Time windows (the duration prefix of the URLs) that may be requested, e.g. ["48h", "30d"].
     # Empty: any duration is served, and clients decide how much of the archive a request spans.
     "allowed_durations": [],

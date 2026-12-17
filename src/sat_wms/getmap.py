@@ -16,6 +16,7 @@ from rio_tiler.models import ImageData
 from sat_wms import timings
 from sat_wms.catalogue import Catalogue
 from sat_wms.config import config, get_supported_crs
+from sat_wms.map_tiles import map_from_tiles, plan_tiles
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
     MEDIA_TYPES,
@@ -103,19 +104,32 @@ async def generate_map(
     if not assets and options.empty_no_content:
         return Response(status_code=204, headers=headers)
 
+    plan = None
+    if assets and config.get("getmap_from_tiles"):
+        plan = plan_tiles(wms.bbox, wms.srid, wms.width, wms.height, options.wmts_max_zoom)
     try:
-        async with render_slot(client_gone):
-            result = await _read_and_composite(assets, wms, client_gone) if assets else None
-            if result is None:
-                # Off the event loop and within the render limit: a large empty image is not cheap either.
-                image = await asyncio.get_running_loop().run_in_executor(
-                    None, empty_image, wms.width, wms.height, wms.fmt)
-            else:
-                image = await encode_image(result, wms.fmt)
+        if plan is not None:
+            # The tiles wait for the render slots they need themselves.
+            result = await map_from_tiles(mda, wms.layer_name, plan, duration, time_str=params.get("TIME"),
+                                          fmt=wms.fmt, options=options, client_gone=client_gone)
+            timings.note("scenes", len(assets))
+            image = await _encoded(result, wms)
+        else:
+            async with render_slot(client_gone):
+                result = await _read_and_composite(assets, wms, client_gone) if assets else None
+                image = await _encoded(result, wms)
     except RenderRefusedError as refused:
         return refused.response
 
     return Response(content=image, media_type=media_type, headers=headers)
+
+
+async def _encoded(result: "ImageData | None", wms: "WmsParams") -> bytes:
+    """Encode the image of a map, the empty image if there is none."""
+    if result is None:
+        # Off the event loop: a large empty image is not cheap either.
+        return await asyncio.get_running_loop().run_in_executor(None, empty_image, wms.width, wms.height, wms.fmt)
+    return await encode_image(result, wms.fmt)
 
 
 def parse_wms_params(params: dict) -> WmsParams:
