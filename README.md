@@ -223,6 +223,7 @@ All settings are read at startup, from environment variables with the prefix `SA
 | `SAT_WMS_ALLOWED_DURATIONS` | *(any)* | Comma-separated time windows that may be requested, e.g. `48h,30d`. Other `{duration}` prefixes get a 404. Leave empty to serve any duration. |
 | `SAT_WMS_DATA_ROOTS` | *(anywhere)* | Comma-separated directories the catalogued files must lie under, e.g. `/data/imagery`. Entries elsewhere (other paths, links leading out, remote URLs) are skipped and logged. Leave empty to open whatever the catalogue names. |
 | `SAT_WMS_MAX_MAP_PIXELS` | `8192` | Largest `WIDTH` or `HEIGHT` accepted by GetMap. The default fits an 8K screen (7680×4320). |
+| `SAT_WMS_GETMAP_FROM_TILES` | `false` | Make WMS maps of the tiles of the disk tile cache where they suit, instead of reading the scenes (see [Maps made of tiles](#maps-made-of-tiles)) |
 | `SAT_WMS_MAX_WAITING_RENDERS` | `0` *(unbounded)* | How many requests may wait for a render slot (there is one slot per CPU core). Further requests get a 503 with `Retry-After: 1` instead of queueing. |
 
 ### Using a config file
@@ -343,6 +344,8 @@ that time went:
 | `scenes` | Scenes the catalogue found for the request |
 | `read_scenes` | Scenes actually read: reading stops once the image has no gaps left |
 | `cache` | `hit` or `miss` of the disk tile cache, when it is enabled |
+| `zoom`, `tiles` | For a [map made of tiles](#maps-made-of-tiles): the zoom level of the tiles, and how many |
+| `tile_fetch`, `stitch` | For such a map: time to get its tiles (from the cache, or drawn), and to put them together |
 
 A stage the request did not go through is left out, so a tile served from the disk cache has no `read` or `encode`.
 The line holds the address of the request and nothing about who made it: no client address, no headers. The
@@ -399,6 +402,29 @@ The catalogue is asked for the scenes on every request (a few milliseconds), whi
 Each tile carries an `ETag` made of the same key. When the `Cache-Control` lifetime of a tile has passed (60 s for the latest time), the browser asks again with `If-None-Match` and gets a `304 Not Modified` without the image if the tile is still the same. Tiles over areas without any scene are answered from a transparent tile that is made once.
 
 Disk usage is roughly `(tiles per session) × (tile size)`.  For SAR at z=5 over a 48 h window, expect ~1–3 MB per tile.
+
+### Maps made of tiles
+
+A WMS map (GetMap) is normally read from the scenes at every request, as its box and size can be anything. With
+
+```bash
+export SAT_WMS_GETMAP_FROM_TILES=true
+```
+
+a map is instead put together from the tiles of the disk tile cache, whenever it is asked in a projection that has
+a tile grid, at a resolution close to one of its zoom levels (within a factor √2, which holds between any two
+levels). The tiles it needs that are not in the cache yet are drawn and kept, so maps and WMTS tiles fill the same
+cache and both profit: this is what makes animations over WMS, which ask the same box at many times, fast. Each
+pixel of the map shows the pixel of the tiles under its centre; a map asked exactly on the grid is the tiles
+unchanged.
+
+Maps in other projections, and maps finer than the deepest zoom level (`wmts_max_zoom`), are read from the scenes
+as before. Things to know:
+
+- The first map over an area is not faster: its tiles have to be drawn. It needs `tile_cache_dir` to be of use.
+- With lossy tiles (WebP) the map is encoded twice, once per tile and once as a whole, and is slightly softer than
+  a map read from the scenes.
+- A map whose tiles cannot be drawn because the render queue is full (`max_waiting_renders`) gets the same 503.
 
 ---
 
