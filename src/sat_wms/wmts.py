@@ -16,6 +16,7 @@ from rio_tiler.errors import TileOutsideBounds
 from sat_wms import timings
 from sat_wms.catalogue import Catalogue, bbox_crs_of
 from sat_wms.config import config, get_supported_crs
+from sat_wms.credits import credits_of_layer
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import (
     DEFAULT_RENDER_OPTIONS,
@@ -93,6 +94,7 @@ async def generate_wmts_capabilities(
             "end_range_str": ceil_dt(layer["end_time"], interval_min).strftime("%Y-%m-%dT%H:%M:00Z"),
             "lon_min": lon_min, "lat_min": lat_min,
             "lon_max": lon_max, "lat_max": lat_max,
+            "credits": credits_of_layer(layer["start_time"], layer["end_time"]),
             "time_values": None,
         }
         if stepped:
@@ -102,6 +104,10 @@ async def generate_wmts_capabilities(
             entry["time_values"] = [t.strftime("%Y-%m-%dT%H:%M:%SZ") for t in times]
         layers.append(entry)
 
+    service_credits = None
+    if raw_layers:
+        service_credits = credits_of_layer(min(layer["start_time"] for layer in raw_layers),
+                                           max(layer["end_time"] for layer in raw_layers))
     tms_entries = [_tms_entry(t, wmts_max_zoom) for t in all_tms()]
     tile_formats = ["image/webp"] if force_webp else ["image/png", "image/webp"]
 
@@ -112,6 +118,7 @@ async def generate_wmts_capabilities(
             "title": title,
             "online_resource": online_resource or "",
             "layers": layers,
+            "credits": service_credits,
             "tms_entries": tms_entries,
             "tile_formats": tile_formats,
             "info_extensions": INFO_EXTENSIONS,

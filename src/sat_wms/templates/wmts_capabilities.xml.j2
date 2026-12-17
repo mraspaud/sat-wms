@@ -7,6 +7,9 @@
     <ows:Title>{{ title }}</ows:Title>
     <ows:ServiceType>OGC WMTS</ows:ServiceType>
     <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
+    {%- if credits %}
+    <ows:AccessConstraints>{{ credits }}</ows:AccessConstraints>
+    {%- endif %}
   </ows:ServiceIdentification>
   <ows:OperationsMetadata>
     <ows:Operation name="GetCapabilities">
@@ -23,6 +26,9 @@
     {%- for layer in layers %}
     <Layer>
       <ows:Title>{{ layer.layer_name }}</ows:Title>
+      {%- if layer.credits %}
+      <ows:Abstract>{{ layer.credits }}</ows:Abstract>
+      {%- endif %}
       <ows:Identifier>{{ layer.layer_name }}</ows:Identifier>
       <ows:WGS84BoundingBox>
         <ows:LowerCorner>{{ layer.lon_min }} {{ layer.lat_min }}</ows:LowerCorner>

@@ -189,18 +189,22 @@ shown at a pixel of a map (WMS) or of a tile (WMTS), for the same `TIME` as the 
 - The formats are `application/json` (GeoJSON, the default), `text/html` and `text/plain`.
 - `time` is the acquisition time of the scene. `platform_name` and `instrument_mode` are told when the catalogue
   has them, which is the case with MongoDB (they are fields of the recorded messages) and not with PostGIS or CSV.
+- `credit` is told when a [credit line](#credit-lines) is configured for the platform of the scene.
 - Where no scene has data, the collection is empty.
 - The answer comes from the footprints in the catalogue, no image is opened. Within a few pixels of the edge of a
   scene, where a footprint can be slightly wider than the data, the map may show the scene underneath instead.
 
 ## Configuration
 
-All settings are read from environment variables at startup with the prefix `SAT_WMS_`.
+All settings are read at startup, from environment variables with the prefix `SAT_WMS_` or from a
+[config file](#using-a-config-file).
 
 | Variable | Default | Description |
 |---|---|---|
 | `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string, `mongodb://` URL, or path to a `.csv` catalogue |
 | `SAT_WMS_MONGODB_COLLECTION` | `products` | Collection holding the product documents when the database URL is a MongoDB one |
+| `SAT_WMS_SENSOR` | *(empty)* | MongoDB: serve only the files recorded for this sensor, e.g. `sar` (empty: every sensor) |
+| `SAT_WMS_PRODUCTS` | *(empty)* | MongoDB: serve only these product names, comma-separated, e.g. `sar-ice,HH,VV` (empty: all) |
 | `SAT_WMS_BASE_URL` | `http://localhost:8000` | Public base URL included in `OnlineResource` |
 | `SAT_WMS_WMS_TITLE` | `Sat-WMS` | Base service title in GetCapabilities (duration suffix appended automatically) |
 | `SAT_WMS_GRANULE_INTERVAL` | `5m` | Granule repeat cycle (`5m`, `10m`, `15m`, `1h`, …) |
@@ -221,16 +225,61 @@ All settings are read from environment variables at startup with the prefix `SAT
 | `SAT_WMS_MAX_MAP_PIXELS` | `8192` | Largest `WIDTH` or `HEIGHT` accepted by GetMap. The default fits an 8K screen (7680×4320). |
 | `SAT_WMS_MAX_WAITING_RENDERS` | `0` *(unbounded)* | How many requests may wait for a render slot (there is one slot per CPU core). Further requests get a 503 with `Retry-After: 1` instead of queueing. |
 
-`supported_crs` (list of EPSG codes) can only be set via a YAML config file — environment variables do not support lists. Place the file at one of the standard donfig search paths:
+### Using a config file
+
+Every setting can also be written in a YAML file, under its name without the `SAT_WMS_` prefix and in lower case
+(`SAT_WMS_DATABASE_URL` is `database_url`). Lists and mappings are plain YAML there:
 
 ```yaml
-# ~/.config/sat_wms/sat_wms.yaml
-supported_crs:
-  - EPSG:3575
-  - EPSG:3857
-  - EPSG:5041
-  - EPSG:4326
+# /etc/sat_wms/sat_wms.yaml
+database_url: mongodb://db.example.com/sat_db
+mongodb_collection: files
+base_url: https://wms.example.com
+wms_title: Ice WMS, SAR
+sensor: sar
+products: [sar-ice, HH, VV]
+supported_crs: [EPSG:3575, EPSG:3857, EPSG:5041, EPSG:4326]
+allowed_durations: [6h, 12h, 24h, 48h, 96h]
+data_roots: [/data/imagery]
+timestep_mode: stepped
+snapshot_step: 6h
+snapshot_count: 4
+force_webp: true
+tile_cache_dir: /var/cache/sat_wms
+tile_cache_max_size_mb: 20000
+max_waiting_renders: 200
+credits:
+  RS02: "RADARSAT-2 Data and Products © MDA ({year})"
 ```
+
+- The files are looked for in `/etc/sat_wms/`, in `etc/sat_wms/` of the Python environment and in
+  `~/.config/sat_wms/`; every `.yaml` file found there is read. Set `SAT_WMS_CONFIG` to a file or a directory to
+  read from another place as well.
+- An environment variable wins over the file, so a file can hold the common settings and the environment what
+  differs between instances.
+- The file is read at startup: restart the server after changing it.
+- A password in `database_url` is then in the file: keep it readable by the server's user only, or leave that one
+  setting to the environment.
+
+### Credit lines
+
+Data providers often ask for a credit wherever their data is shown. `credits` maps platform names to the text to
+show; a name may hold wildcards (`Sentinel-1*`, `*` for every platform, the exact name winning over a pattern),
+and `{year}` stands for the year of acquisition:
+
+```yaml
+credits:
+  RS02: "RADARSAT-2 Data and Products © MacDonald, Dettwiler and Associates Ltd. ({year}) – All Rights Reserved"
+  "Sentinel-1*": "Contains modified Copernicus Sentinel data ({year})"
+```
+
+- `GetFeatureInfo` tells the credit of the scene under the point, as `credit`. Catalogues that do not record the
+  platform (PostGIS, CSV) only get the credit given for `*`.
+- The capabilities tell every configured credit with each layer, for the years the layer spans
+  (`2025-2026`): as `<Attribution>` in WMS, as `<ows:Abstract>` and in the service's
+  `<ows:AccessConstraints>` in WMTS. They list all configured platforms, not only those a layer holds.
+- Whether a credit is displayed is up to the client. Nothing is drawn on the images.
+- As an environment variable, the mapping is written as JSON: `SAT_WMS_CREDITS='{"RS02": "..."}'`.
 
 ### Example production environment
 

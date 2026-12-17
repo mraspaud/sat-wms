@@ -12,6 +12,7 @@ from fastapi import Response
 
 from sat_wms import timings
 from sat_wms.catalogue import Catalogue
+from sat_wms.credits import credit_of
 from sat_wms.getmap import WmsRequestError, parse_wms_params
 from sat_wms.rendering import INFO_FORMATS
 from sat_wms.time_utils import parse_time_window
@@ -110,7 +111,11 @@ def _properties(layer_title: str, scene: dict | None) -> dict | None:
     """What is told about the scene, as text, or None when there is no scene."""
     if scene is None:
         return None
-    return {"layer": layer_title, **{key: _as_text(value) for key, value in scene.items()}}
+    properties = {"layer": layer_title, **{key: _as_text(value) for key, value in scene.items()}}
+    credit = credit_of(scene.get("platform_name"), scene["time"]) if "time" in scene else None
+    if credit:
+        properties["credit"] = credit
+    return properties
 
 
 def _as_text(value) -> str:

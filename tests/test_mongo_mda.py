@@ -408,3 +408,133 @@ async def test_a_layer_with_footprints_in_two_projections_uses_that_of_its_newes
     assert len(warnings) == 1
     assert "EPSG:3575" in warnings[0]
     assert "EPSG:3031" in warnings[0]
+
+
+_QUERY_PARTS = ("find", "aggregate", "distinct", "filter", "sort", "projection", "limit", "pipeline", "key", "query",
+                "cursor")
+
+
+async def _indexes_the_database_weighs(products, queries):
+    """Run catalogue queries and return the names of the indexes the database considered for them."""
+    database = products.database
+    await database.command("profile", 2)
+    try:
+        await queries()
+    finally:
+        await database.command("profile", 0)
+    weighed = set()
+    async for entry in database["system.profile"].find({"ns": products.full_name}):
+        command = {part: entry["command"][part] for part in _QUERY_PARTS if part in entry["command"]}
+        if next(iter(command), None) not in ("find", "aggregate", "distinct"):
+            continue
+        plans = await database.command("explain", command, verbosity="allPlansExecution")
+        weighed.update(_index_names(plans))
+    return weighed
+
+
+def _index_names(plans):
+    if isinstance(plans, dict):
+        for key, value in plans.items():
+            if key == "indexName":
+                yield value
+            else:
+                yield from _index_names(value)
+    elif isinstance(plans, list):
+        for plan in plans:
+            yield from _index_names(plan)
+
+
+@pytest.mark.asyncio
+async def test_an_index_on_the_uri_is_never_weighed_against_that_on_the_footprints(products):
+    """Recorders index the uri of every file: walking that index means reading the whole collection."""
+    await products.insert_many(
+        [make_document(uri=f"/data/{number}.tiff") for number in range(5)]
+        + [{"uri": f"/data/other{number}.nc", "productname": "other", "start_time": datetime(2026, 12, 9, 16)}
+           for number in range(50)])
+    await products.create_index([("uri", 1)])
+    await products.create_index([("footprint.crs", 1), ("productname", 1), ("start_time", -1)])
+    mda = MongoMetadataRepository(products)
+
+    async def queries():
+        assert len(await mda.get_layers()) == 1
+        assert await mda.get_latest_time("sar-ice-log") is not None
+        assert len(await mda.get_map_assets("sar-ice-log", [0, 0, 50_000, 50_000], *WINDOW, src_srid=3575)) == 5
+        assert await mda.get_scene_at("sar-ice-log", 10.0, 10.0, *WINDOW, src_srid=3575) is not None
+
+    weighed = await _indexes_the_database_weighs(products, queries)
+    assert weighed == {"footprint.crs_1_productname_1_start_time_-1"}
+
+
+def _of_sensor(sensor, **kwargs):
+    return make_document(**kwargs) | {"sensor": sensor}
+
+
+async def _seen(mda, layer="sar-ice-log"):
+    """What a catalogue shows of a layer: whether it is listed, its latest time, its files and the scene at a point."""
+    listed = layer in [summary["layer_name"] for summary in await mda.get_layers()]
+    files = [asset["filename"] for asset in await mda.get_map_assets(layer, [0, 0, 50_000, 50_000], *WINDOW,
+                                                                    src_srid=3575)]
+    scene = await mda.get_scene_at(layer, 10.0, 10.0, *WINDOW, src_srid=3575)
+    return listed, await mda.get_latest_time(layer), files, scene
+
+
+@pytest.mark.asyncio
+async def test_a_catalogue_for_one_sensor_leaves_out_the_files_of_the_others(products):
+    await products.insert_many([
+        _of_sensor("sar", uri="/data/sar.tiff", start_time=datetime(2026, 12, 9, 16, 10)),
+        _of_sensor("viirs", uri="/data/viirs.tiff", start_time=datetime(2026, 12, 9, 16, 20)),
+        make_document(uri="/data/unknown.tiff", start_time=datetime(2026, 12, 9, 16, 30)),
+        _of_sensor("viirs", uri="/data/overview.tiff", productname="overview"),
+    ])
+    listed, latest, files, scene = await _seen(MongoMetadataRepository(products, sensor="sar"))
+    assert listed
+    assert latest == datetime(2026, 12, 9, 16, 10)
+    assert files == ["/data/sar.tiff"]
+    assert scene["time"] == datetime(2026, 12, 9, 16, 10)
+    assert await _seen(MongoMetadataRepository(products, sensor="sar"), "overview") == (False, None, [], None)
+
+
+@pytest.mark.asyncio
+async def test_a_file_recorded_with_a_list_of_sensors_belongs_to_each_of_them(products):
+    await products.insert_one(_of_sensor(["sar", "altimeter"], uri="/data/both.tiff"))
+    assert (await _seen(MongoMetadataRepository(products, sensor="sar")))[2] == ["/data/both.tiff"]
+    assert (await _seen(MongoMetadataRepository(products, sensor="viirs")))[2] == []
+
+
+@pytest.mark.asyncio
+async def test_a_catalogue_for_some_products_leaves_out_the_others(products):
+    await products.insert_many([
+        make_document(uri="/data/ice.tiff"),
+        make_document(uri="/data/hh.tiff", productname="HH"),
+        make_document(uri="/data/overview.tiff", productname="overview"),
+    ])
+    mda = MongoMetadataRepository(products, products=["sar-ice-log", "HH"])
+    assert sorted(layer["layer_name"] for layer in await mda.get_layers()) == ["HH", "sar-ice-log"]
+    assert (await _seen(mda, "HH"))[2] == ["/data/hh.tiff"]
+    assert await _seen(mda, "overview") == (False, None, [], None)
+
+
+@pytest.mark.asyncio
+async def test_a_catalogue_without_a_selection_shows_every_sensor_and_product(products):
+    await products.insert_many([_of_sensor("sar", uri="/data/sar.tiff"),
+                                _of_sensor("viirs", uri="/data/overview.tiff", productname="overview")])
+    mda = MongoMetadataRepository(products, sensor="", products=[])
+    assert sorted(layer["layer_name"] for layer in await mda.get_layers()) == ["overview", "sar-ice-log"]
+
+
+@pytest.mark.asyncio
+async def test_selecting_a_sensor_and_products_weighs_no_index_but_that_on_the_footprints(products):
+    await products.insert_many(
+        [_of_sensor("sar", uri=f"/data/{number}.tiff") for number in range(5)]
+        + [{"uri": f"/data/other{number}.nc", "productname": "other", "sensor": "viirs",
+            "start_time": datetime(2026, 12, 9, 16)} for number in range(50)])
+    for key in ("uri", "sensor"):
+        await products.create_index([(key, 1)])
+    await products.create_index([("footprint.crs", 1), ("productname", 1), ("start_time", -1)])
+    mda = MongoMetadataRepository(products, sensor="sar", products=["sar-ice-log"])
+
+    async def queries():
+        assert await _seen(mda) == (True, datetime(2026, 12, 9, 16, 14, 17), [f"/data/{n}.tiff" for n in range(5)],
+                                    {"time": datetime(2026, 12, 9, 16, 14, 17), "platform_name": "RS02"})
+
+    assert await _indexes_the_database_weighs(products, queries) == {"footprint.crs_1_productname_1_start_time_-1"}

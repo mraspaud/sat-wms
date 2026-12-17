@@ -23,6 +23,11 @@ config = Config("sat_wms", defaults=[{
     # MongoDB catalogue (database_url starting with mongodb://): the collection holding the
     # recorded product messages.
     "mongodb_collection": "products",
+    # What a MongoDB catalogue serves of a collection shared with other data: the files recorded
+    # for this sensor (e.g. "sar"), and those of these product names (e.g. ["sar-ice", "HH"]).
+    # Empty: every sensor, every product.
+    "sensor": "",
+    "products": [],
     # Disk tile cache: set tile_cache_dir to a writable path to enable.
     "tile_cache_dir": "",
     "tile_cache_ttl_days": 7,
@@ -42,6 +47,10 @@ config = Config("sat_wms", defaults=[{
     # requests get a 503 with Retry-After instead of joining the queue. 0: the queue is unbounded.
     "max_waiting_renders": 0,
     "cors_allow_origins": ["*"],
+    # Credit lines the data providers ask for, by platform name (wildcards allowed, "*" for all),
+    # e.g. {"RS02": "RADARSAT-2 Data and Products © MDA ({year})"}; {year} is the year of
+    # acquisition. Shown with feature info and with the layers in the capabilities.
+    "credits": {},
 }])
 
 _DEFAULT_CRS = ["EPSG:3575", "EPSG:3857", "EPSG:5041", "EPSG:4326"]
@@ -63,6 +72,11 @@ def get_allowed_durations() -> list[str]:
 def get_data_roots() -> list[str]:
     """Return the directories files may be read from (empty: anywhere), accepting lists and comma-separated strings."""
     return _as_list(config.get("data_roots"))
+
+
+def get_products() -> list[str]:
+    """Return the product names a MongoDB catalogue serves (empty: all), accepting lists and comma-separated strings."""
+    return _as_list(config.get("products"))
 
 
 def _as_list(value) -> list[str]:

@@ -3,6 +3,7 @@
 
 from sat_wms.catalogue import bbox_crs_of
 from sat_wms.config import config
+from sat_wms.credits import credits_of_layer
 from sat_wms.postgis_utils import parse_postgis_box
 from sat_wms.rendering import INFO_FORMATS
 from sat_wms.time_utils import _to_iso_duration, ceil_dt, compute_snapshot_times, floor_dt, parse_duration
@@ -30,6 +31,7 @@ async def generate_capabilities(
             "end_range_str": ceil_dt(layer["end_time"], interval_min).strftime("%Y-%m-%dT%H:%M:00Z"),
             "minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy,
             "bbox_crs": bbox_crs_of(layer),
+            "credits": credits_of_layer(layer["start_time"], layer["end_time"]),
             "time_values": None,
         }
         if stepped:
