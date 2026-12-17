@@ -7,6 +7,7 @@ import functools
 import logging
 
 import morecantile
+import numpy as np
 import pyproj
 from pyproj import Transformer
 
@@ -25,6 +26,9 @@ _PREFERRED_BUILTIN: dict[int, str] = {
 _EXTENT_OVERRIDES: dict[int, tuple[float, float, float, float]] = {
     3575: (-5_400_000.0, -5_400_000.0, 5_400_000.0, 5_400_000.0),
 }
+
+# How many longitudes and latitudes of an area of use are projected to find its extent.
+_EXTENT_SAMPLES = 73
 
 # Override the auto-generated TMS identifier for backward compatibility.
 _ID_OVERRIDES: dict[int, str] = {
@@ -84,22 +88,20 @@ def _compute_extent(
     crs: pyproj.CRS,
     aou: pyproj.aoi.AreaOfInterest,
 ) -> tuple[float, float, float, float] | None:
-    """Project the area_of_use geographic corners into *crs* and return the bounding box."""
-    t = Transformer.from_crs(4326, crs, always_xy=True)
-    xs: list[float] = []
-    ys: list[float] = []
-    for lon in (aou.west, aou.east):
-        for lat in (aou.south, aou.north):
-            try:
-                x, y = t.transform(lon, lat)
-                if abs(x) < 1e10 and abs(y) < 1e10:  # filter inf/overflow
-                    xs.append(x)
-                    ys.append(y)
-            except Exception:  # noqa: BLE001
-                log.debug("Transform failed at lon=%s lat=%s — skipped", lon, lat)
-    if not xs:
+    """Project the area of use into *crs* and return the box around it.
+
+    The whole area is sampled, not only its corners: in a polar projection the corners of an area
+    that goes around the globe all lie on one meridian, and say nothing of the other side of the pole.
+    """
+    east = aou.east if aou.east > aou.west else aou.east + 360  # an area across the antimeridian
+    lons, lats = np.meshgrid(np.linspace(aou.west, east, _EXTENT_SAMPLES),
+                             np.linspace(aou.south, aou.north, _EXTENT_SAMPLES))
+    xs, ys = Transformer.from_crs(4326, crs, always_xy=True).transform(lons.ravel(), lats.ravel())
+    usable = np.isfinite(xs) & np.isfinite(ys) & (np.abs(xs) < 1e10) & (np.abs(ys) < 1e10)
+    if not usable.any():
         return None
-    return min(xs), min(ys), max(xs), max(ys)
+    xs, ys = xs[usable], ys[usable]
+    return float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())
 
 
 def build_registry(supported_crs: list[str]) -> None:
