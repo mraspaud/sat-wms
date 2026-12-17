@@ -179,13 +179,13 @@ async def test_a_map_with_scenes_beyond_the_grid_is_read_from_the_scenes(catalog
 @pytest.mark.asyncio
 async def test_a_map_with_scenes_of_another_projection_beyond_the_grid_is_read_from_the_scenes(catalogue, synth_mda):
     """The scene is known by its box in another projection than the map, and lies outside the grid of the map."""
-    catalogue.box = (430000, -3064000, 623000, -2697000)  # the Gulf of Bothnia, north of the Estonian grid
+    catalogue.box = (-1525000, -2600000, -1080000, -2300000)  # Iceland, west of the Estonian grid
     with config.set(supported_crs=["EPSG:3575", "EPSG:3301"]):
         build_registry(["EPSG:3575", "EPSG:3301"])
         grid = get_by_epsg(3301)
         cell = grid.matrix(0).cellSize
-        left, top = grid.xy_bbox.left, grid.xy_bbox.top + 300 * cell
-        response = await _map(catalogue, (left, top - 400 * cell, left + 256 * cell, top), 256, 400, CRS="EPSG:3301")
+        left, top = grid.xy_bbox.left - 300 * cell, grid.xy_bbox.top
+        response = await _map(catalogue, (left, top - 256 * cell, left + 400 * cell, top), 400, 256, CRS="EPSG:3301")
     assert catalogue.read == []
     assert response.status_code in (200, 204)
 

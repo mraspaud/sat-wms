@@ -32,3 +32,16 @@ def test_the_grid_of_a_polar_projection_goes_all_around_the_pole(epsg):
 @pytest.mark.parametrize(("epsg", "places"), [(3067, FINLAND), (3301, ESTONIA)])
 def test_the_grid_of_a_national_projection_covers_the_country(epsg, places):
     assert _places_outside_the_grid(epsg, places) == []
+
+
+THE_BALTIC_SEA = {"Gdansk": (18.6, 54.4), "Copenhagen": (12.6, 55.7), "Stockholm": (18.1, 59.3), "Oulu": (25.5, 65.0),
+                  "Saint Petersburg": (30.3, 59.9), "Riga": (24.1, 56.95)}
+THE_NORDIC_SEAS = {"Bergen": (5.3, 60.4), "Tromsø": (19.0, 69.7), "the south of Svalbard": (16.0, 77.0),
+                   "the White Sea": (38.0, 65.5), "Gdansk": (18.6, 54.4)}
+AT_54_NORTH = {f"54°N {lon}°E": (lon, 54.0) for lon in (-135, -90, -45, 0, 45, 90, 135, 180)}
+
+
+@pytest.mark.parametrize(("epsg", "places"), [(3301, THE_BALTIC_SEA), (3067, THE_NORDIC_SEAS), (3411, AT_54_NORTH)])
+def test_the_grid_of_a_projection_reaches_into_the_surroundings_of_its_area(epsg, places):
+    """A view is not cut where the official area of the projection ends: the seas around a country are in its grid."""
+    assert _places_outside_the_grid(epsg, places) == []

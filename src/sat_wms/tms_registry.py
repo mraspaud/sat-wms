@@ -30,6 +30,9 @@ _EXTENT_OVERRIDES: dict[int, tuple[float, float, float, float]] = {
 # How many longitudes and latitudes of an area of use are projected to find its extent.
 _EXTENT_SAMPLES = 73
 
+# How far beyond its area of use the grid of a projection reaches, in degrees of longitude and latitude.
+_EXTENT_MARGIN_DEGREES = 10.0
+
 # Override the auto-generated TMS identifier for backward compatibility.
 _ID_OVERRIDES: dict[int, str] = {
     3575: "NorthPolarLAEAEurope",
@@ -88,14 +91,20 @@ def _compute_extent(
     crs: pyproj.CRS,
     aou: pyproj.aoi.AreaOfInterest,
 ) -> tuple[float, float, float, float] | None:
-    """Project the area of use into *crs* and return the box around it.
+    """Project the area of use and its surroundings into *crs* and return the box around them.
+
+    The area is widened by `_EXTENT_MARGIN_DEGREES` on each side: a view is not to be cut where the
+    official area of a projection ends, a national grid shows the seas around the country as well.
 
     The whole area is sampled, not only its corners: in a polar projection the corners of an area
     that goes around the globe all lie on one meridian, and say nothing of the other side of the pole.
     """
     east = aou.east if aou.east > aou.west else aou.east + 360  # an area across the antimeridian
-    lons, lats = np.meshgrid(np.linspace(aou.west, east, _EXTENT_SAMPLES),
-                             np.linspace(aou.south, aou.north, _EXTENT_SAMPLES))
+    west, east = aou.west - _EXTENT_MARGIN_DEGREES, east + _EXTENT_MARGIN_DEGREES
+    if east - west > 360:
+        west, east = -180.0, 180.0
+    south, north = max(aou.south - _EXTENT_MARGIN_DEGREES, -90.0), min(aou.north + _EXTENT_MARGIN_DEGREES, 90.0)
+    lons, lats = np.meshgrid(np.linspace(west, east, _EXTENT_SAMPLES), np.linspace(south, north, _EXTENT_SAMPLES))
     xs, ys = Transformer.from_crs(4326, crs, always_xy=True).transform(lons.ravel(), lats.ravel())
     usable = np.isfinite(xs) & np.isfinite(ys) & (np.abs(xs) < 1e10) & (np.abs(ys) < 1e10)
     if not usable.any():
