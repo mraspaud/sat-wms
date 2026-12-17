@@ -58,8 +58,18 @@ class TileCache:
     def put(self, layer: str, tms_id: str, z: int, y: int, x: int,
             time_bucket: str, ext: str, data: bytes) -> None:
         """Write tile bytes to disk atomically, then evict LRU tiles if over the size cap."""
+        if self.write(layer, tms_id, z, y, x, time_bucket, ext, data):
+            self.keep_within_limit(len(data))
+
+    def write(self, layer: str, tms_id: str, z: int, y: int, x: int,
+              time_bucket: str, ext: str, data: bytes) -> bool:
+        """Write tile bytes to disk atomically, and tell whether `keep_within_limit` is to be called for them.
+
+        This is the quick half of `put`. The other half can take long on a large cache (it walks the
+        directory now and then), so a server calls it where it holds up nobody.
+        """
         if not self._dir or not _is_safe(layer, tms_id):
-            return
+            return False
         p = self._path(layer, tms_id, z, y, x, time_bucket, ext)
         p.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=p.parent, suffix=".tmp")
@@ -71,11 +81,13 @@ class TileCache:
             os.close(fd)
             Path(tmp).unlink(missing_ok=True)
             raise
-        if self._max_size_bytes:
-            self._keep_within_limit(len(data))
+        return bool(self._max_size_bytes)
 
-    def _keep_within_limit(self, written: int) -> None:
+    def keep_within_limit(self, written: int, written_at: float | None = None) -> None:
         """Account for the bytes just written and delete least-recently-used tiles while over the size cap.
+
+        `written_at` is the `time.monotonic()` of the write, for a caller that does not call this right
+        after it: bytes written before the cache was last measured are in that measure already.
 
         The directory is only walked to (re)measure the cache: on first use, every
         `_RESCAN_SECONDS` (other processes may share the directory), and when the remembered
@@ -84,7 +96,7 @@ class TileCache:
         usage = _USAGE.get(self._dir)
         if usage is None or time.monotonic() - usage.measured_at > _RESCAN_SECONDS:
             usage = _USAGE[self._dir] = _measure(self._dir)
-        else:
+        elif written_at is None or written_at >= usage.measured_at:
             usage.size += written
 
         measured_again = False
