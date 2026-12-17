@@ -201,6 +201,8 @@ All settings are read from environment variables at startup with the prefix `SAT
 |---|---|---|
 | `SAT_WMS_DATABASE_URL` | `postgresql://user:pass@localhost/viirs_db` | psycopg connection string, `mongodb://` URL, or path to a `.csv` catalogue |
 | `SAT_WMS_MONGODB_COLLECTION` | `products` | Collection holding the product documents when the database URL is a MongoDB one |
+| `SAT_WMS_SENSOR` | *(empty)* | MongoDB: serve only the files recorded for this sensor, e.g. `sar` (empty: every sensor) |
+| `SAT_WMS_PRODUCTS` | *(empty)* | MongoDB: serve only these product names, comma-separated, e.g. `sar-ice,HH,VV` (empty: all) |
 | `SAT_WMS_BASE_URL` | `http://localhost:8000` | Public base URL included in `OnlineResource` |
 | `SAT_WMS_WMS_TITLE` | `Sat-WMS` | Base service title in GetCapabilities (duration suffix appended automatically) |
 | `SAT_WMS_GRANULE_INTERVAL` | `5m` | Granule repeat cycle (`5m`, `10m`, `15m`, `1h`, …) |

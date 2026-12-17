@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from sat_wms import timings
 from sat_wms.capabilities import generate_capabilities
-from sat_wms.config import config, get_allowed_durations, get_cors_allow_origins, get_supported_crs
+from sat_wms.config import config, get_allowed_durations, get_cors_allow_origins, get_products, get_supported_crs
 from sat_wms.featureinfo import generate_feature_info, generate_tile_feature_info
 from sat_wms.local_mda import make_mda
 from sat_wms.logs import configure_logging
@@ -37,7 +37,7 @@ async def lifespan(app: FastAPI):
         from sat_wms.mongo_mda import MongoMetadataRepository  # noqa: PLC0415
         async with AsyncMongoClient(conn_str) as client:
             collection = client.get_default_database()[config.get("mongodb_collection")]
-            app.state.mda = MongoMetadataRepository(collection)
+            app.state.mda = MongoMetadataRepository(collection, sensor=config.get("sensor"), products=get_products())
             yield
     else:
         from psycopg_pool import AsyncConnectionPool  # noqa: PLC0415

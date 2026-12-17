@@ -23,6 +23,11 @@ config = Config("sat_wms", defaults=[{
     # MongoDB catalogue (database_url starting with mongodb://): the collection holding the
     # recorded product messages.
     "mongodb_collection": "products",
+    # What a MongoDB catalogue serves of a collection shared with other data: the files recorded
+    # for this sensor (e.g. "sar"), and those of these product names (e.g. ["sar-ice", "HH"]).
+    # Empty: every sensor, every product.
+    "sensor": "",
+    "products": [],
     # Disk tile cache: set tile_cache_dir to a writable path to enable.
     "tile_cache_dir": "",
     "tile_cache_ttl_days": 7,
@@ -63,6 +68,11 @@ def get_allowed_durations() -> list[str]:
 def get_data_roots() -> list[str]:
     """Return the directories files may be read from (empty: anywhere), accepting lists and comma-separated strings."""
     return _as_list(config.get("data_roots"))
+
+
+def get_products() -> list[str]:
+    """Return the product names a MongoDB catalogue serves (empty: all), accepting lists and comma-separated strings."""
+    return _as_list(config.get("products"))
 
 
 def _as_list(value) -> list[str]:

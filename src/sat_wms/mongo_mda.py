@@ -36,9 +36,15 @@ _PROJECTION_KEPT_FOR = 300.0
 class MongoMetadataRepository:
     """Repository reading product metadata from a MongoDB collection."""
 
-    def __init__(self, collection):
-        """Initialise with a pymongo AsyncCollection."""
+    def __init__(self, collection, sensor=None, products=None):
+        """Initialise with a pymongo AsyncCollection.
+
+        With a `sensor`, only the files recorded for that sensor are seen; with `products`, only
+        the files of those product names. Without them, every file with a footprint is.
+        """
         self._collection = collection
+        self._sensor = sensor or None
+        self._products = list(products) if products else None
         self._projections = {}
         self._layer_projections = LayerProjections()
 
@@ -47,6 +53,8 @@ class MongoMetadataRepository:
 
         It is looked up in the collection now and then, not for every request.
         """
+        if self._products is not None and layer_name not in self._products:
+            return None
         known = self._projections.get(layer_name)
         if known is not None and known[0] > time.monotonic():
             return known[1]
@@ -65,18 +73,25 @@ class MongoMetadataRepository:
         self._layer_projections.report(layer_name, found, projection)
         return projection
 
-    @staticmethod
-    def _files(projection=None, layer_name=None, start_dt=None, end_dt=None):
-        """Query for the documents that name a file and have a footprint.
+    def _files(self, projection=None, layer_name=None, start_dt=None, end_dt=None):
+        """Query for the documents of the catalogue: those that name a file and have a footprint.
 
         Narrowed to the footprints in a projection, to a layer, and to a time window, when these are given.
         """
-        # That the uri is a string is asked in a way no index answers: the database would otherwise
-        # weigh an index on the uri, which every document has, against the one on the footprints.
+        # That the uri is a string, and the sensor the one of the catalogue, is asked in a way no index
+        # answers: the database would otherwise weigh an index on the uri or on the sensor, which
+        # every document is in, against the one on the footprints.
+        asked_of_each = [{"$eq": [{"$type": "$uri"}, "string"]}]
+        if self._sensor is not None:
+            # A file is recorded with one sensor or with a list of them.
+            sensors = {"$cond": [{"$isArray": "$sensor"}, "$sensor", ["$sensor"]]}
+            asked_of_each.append({"$in": [self._sensor, sensors]})
         query = {"footprint.crs": projection if projection is not None else {"$type": "string"},
-                 "$expr": {"$eq": [{"$type": "$uri"}, "string"]}}
+                 "$expr": {"$and": asked_of_each}}
         if layer_name is not None:
             query["productname"] = layer_name
+        elif self._products is not None:
+            query["productname"] = {"$in": self._products}
         if start_dt is not None:
             query["start_time"] = {"$gte": start_dt, "$lte": end_dt}
         return query
