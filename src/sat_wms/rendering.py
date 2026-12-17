@@ -1,5 +1,6 @@
 """Shared tile-rendering infrastructure (thread pool, semaphore, image helpers)."""
 import asyncio
+import atexit
 import contextlib
 import functools
 import logging
@@ -289,9 +290,9 @@ def _warp_gcp_scene(fp: str, src, dst_crs, bounds, width: int, height: int):
 _WINDOW_MARGIN = 4
 
 # Points of the spline of a scene, along each side of where it meets a grid, that the warp goes through.
-_WARP_POINTS = 13
+_WARP_POINTS = 7
 
-# Scenes whose spline is kept: finding it for hundreds of control points takes a few milliseconds.
+# Scenes whose spline is kept: finding it for hundreds of control points takes tens of milliseconds.
 _PIXEL_FINDERS: OrderedDict = OrderedDict()
 _PIXEL_FINDERS_KEPT = 1024
 _PIXEL_FINDERS_LOCK = threading.Lock()
@@ -319,8 +320,18 @@ def _pixel_finder(fp: str, src, dst_crs):
     return finder
 
 
+@atexit.register
+def _forget_pixel_finders():
+    """Release the kept splines while GDAL can still do so: it cannot once Python is closing down."""
+    with _PIXEL_FINDERS_LOCK:
+        while _PIXEL_FINDERS:
+            finder = _PIXEL_FINDERS.popitem()[1]
+            if finder is not None:
+                finder.close()
+
+
 class _PixelFinder:
-    """Where in a scene a place is: a thin plate spline through the control points of the scene.
+    """Where in a scene a place is: GDAL's thin plate spline through the control points of the scene.
 
     The points are taken as they lie in the projection asked for. In longitude and latitude a
     scene across the antimeridian has points at both ends of the range of longitudes, and near
@@ -329,33 +340,29 @@ class _PixelFinder:
 
     def __init__(self, xs, ys, pixels):
         """Find the spline that gives `pixels`, as (column, row), at the places `xs`, `ys`."""
+        from rasterio.control import GroundControlPoint  # noqa: PLC0415
+        from rasterio.transform import GCPTransformer  # noqa: PLC0415
+
         self.left, self.right, self.bottom, self.top = xs.min(), xs.max(), ys.min(), ys.max()
-        self._centre = np.array([xs.mean(), ys.mean()])
-        self._scale = max(self.right - self.left, self.top - self.bottom, 1.0)
-        self._places = (np.column_stack([xs, ys]) - self._centre) / self._scale
-        count = len(xs)
-        system = np.zeros((count + 3, count + 3))
-        system[:count, :count] = self._bending(self._places)
-        system[:count, count] = system[count, :count] = 1
-        system[:count, count + 1:] = self._places
-        system[count + 1:, :count] = self._places.T
-        targets = np.zeros((count + 3, 2))
-        targets[:count] = pixels
-        self._weights = np.linalg.lstsq(system, targets, rcond=None)[0]
+        points = [GroundControlPoint(row=row, col=col, x=x, y=y)
+                  for (col, row), x, y in zip(pixels.tolist(), xs.tolist(), ys.tolist(), strict=True)]
+        # Kept open for as long as the scene is remembered; GDAL's spline is released with this object.
+        self._spline = GCPTransformer(points, tps=True)
         self.pixel_size = _scene_pixel_size(pixels, xs, ys)
 
-    def _bending(self, places):
-        """The thin plate kernel between `places` and the control points."""
-        squared = ((places[:, np.newaxis, :] - self._places[np.newaxis, :, :]) ** 2).sum(axis=-1)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            return np.where(squared > 0, 0.5 * squared * np.log(squared), 0.0)
+    def close(self):
+        """Release GDAL's spline."""
+        self._spline.close()
 
     def __call__(self, xs, ys):
         """Return the (column, row) in the scene of each of the places `xs`, `ys`."""
-        places = (np.column_stack([xs, ys]) - self._centre) / self._scale
-        count = len(self._places)
-        return (self._bending(places) @ self._weights[:count] + self._weights[count]
-                + places @ self._weights[count + 1:])
+        rows, cols = self._spline.rowcol(xs, ys, op=_as_is)
+        return np.column_stack([cols, rows])
+
+
+def _as_is(values):
+    """Keep pixel positions as fractions."""
+    return values
 
 
 def _scene_pixel_size(pixels, xs, ys) -> float:
