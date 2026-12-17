@@ -47,6 +47,10 @@ config = Config("sat_wms", defaults=[{
     # requests get a 503 with Retry-After instead of joining the queue. 0: the queue is unbounded.
     "max_waiting_renders": 0,
     "cors_allow_origins": ["*"],
+    # Credit lines the data providers ask for, by platform name (wildcards allowed, "*" for all),
+    # e.g. {"RS02": "RADARSAT-2 Data and Products © MDA ({year})"}; {year} is the year of
+    # acquisition. Shown with feature info and with the layers in the capabilities.
+    "credits": {},
 }])
 
 _DEFAULT_CRS = ["EPSG:3575", "EPSG:3857", "EPSG:5041", "EPSG:4326"]

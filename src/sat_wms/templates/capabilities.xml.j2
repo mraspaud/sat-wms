@@ -48,6 +48,11 @@
                     {{ layer.start_str }}/{{ layer.end_range_str }}/{{ interval_iso }}
                 </Dimension>
                 {% endif %}
+                {%- if layer.credits %}
+                <Attribution>
+                    <Title>{{ layer.credits }}</Title>
+                </Attribution>
+                {%- endif %}
             </Layer>
             {%- endfor %}
         </Layer>
