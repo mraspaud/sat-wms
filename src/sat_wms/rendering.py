@@ -5,8 +5,10 @@ import functools
 import logging
 import os
 import struct
+import threading
 import warnings
 import zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -225,34 +227,56 @@ _OVERVIEW_TOLERANCE = 1.1
 def _warp_gcp_scene(fp: str, src, dst_crs, bounds, width: int, height: int):
     """Warp the part of a scene that is georeferenced by ground control points onto a grid, in one step.
 
-    `src` is the opened scene. It is read at the overview that fits the pixel size of the grid
-    and warped once, with a thin plate spline through the control points: a warped view of the
-    whole scene would let GDAL pick the overview too, but takes several times longer.
+    `src` is the opened scene. It is read at the overview that fits the pixel size of the grid,
+    only where the grid lies, and warped once: a warped view of the whole scene would let GDAL
+    pick the overview too, but takes several times longer.
+
+    The scene is placed by a thin plate spline through its control points as they lie in
+    `dst_crs` (see `_PixelFinder`), which is found once for a scene. The warp itself goes through
+    a few points of that spline around the grid, so that it does not cost more for a scene with
+    hundreds of control points.
     Returns None when the grid is outside the scene.
     """
     import rasterio  # noqa: PLC0415
     from affine import Affine  # noqa: PLC0415
+    from rasterio.control import GroundControlPoint  # noqa: PLC0415
     from rasterio.enums import Resampling  # noqa: PLC0415
     from rasterio.warp import reproject  # noqa: PLC0415
-    from rasterio.warp import transform as transform_points  # noqa: PLC0415
 
-    gcps, gcp_crs = src.gcps
     left, bottom, right, top = bounds
-    xs, ys = transform_points(gcp_crs, dst_crs, [gcp.x for gcp in gcps], [gcp.y for gcp in gcps])
-    xs, ys = np.asarray(xs), np.asarray(ys)
-    inside = np.isfinite(xs) & np.isfinite(ys)
-    if not inside.any() or xs[inside].max() < left or xs[inside].min() > right \
-            or ys[inside].max() < bottom or ys[inside].min() > top:
+    finder = _pixel_finder(fp, src, dst_crs)
+    if finder is None or finder.right < left or finder.left > right or finder.top < bottom or finder.bottom > top:
         return None
 
     pixel_size = max((right - left) / width, (top - bottom) / height)
-    level = _overview_level(src, _scene_pixel_size(gcps, xs, ys), pixel_size)
+    level = _overview_level(src, finder.pixel_size, pixel_size)
     grid = Affine((right - left) / width, 0, left, 0, -(top - bottom) / height, top)
+    full_width = src.width
     with contextlib.ExitStack() as stack:
         if level is not None:
             src = stack.enter_context(rasterio.open(fp, overview_level=level))
+        shrink = src.width / full_width
+        # Where the scene and the grid meet, with a little around it.
+        margin = _WINDOW_MARGIN * pixel_size
+        xs, ys = np.meshgrid(
+            np.linspace(max(left, finder.left) - margin, min(right, finder.right) + margin, _WARP_POINTS),
+            np.linspace(max(bottom, finder.bottom) - margin, min(top, finder.top) + margin, _WARP_POINTS))
+        xs, ys = xs.ravel(), ys.ravel()
+        cols, rows = (finder(xs, ys) * shrink).T
+        first_row = max(int(np.floor(rows.min())) - _WINDOW_MARGIN, 0)
+        last_row = min(int(np.ceil(rows.max())) + _WINDOW_MARGIN, src.height)
+        first_col = max(int(np.floor(cols.min())) - _WINDOW_MARGIN, 0)
+        last_col = min(int(np.ceil(cols.max())) + _WINDOW_MARGIN, src.width)
+        if first_row >= last_row or first_col >= last_col:
+            return None
+        part = ((first_row, last_row), (first_col, last_col))
+        has_data = src.dataset_mask(window=part)[np.newaxis].astype(src.dtypes[0])
+        pixels = np.concatenate([src.read(window=part), has_data])
+        around = [GroundControlPoint(row=float(row - first_row), col=float(col - first_col), x=float(x), y=float(y))
+                  for row, col, x, y in zip(rows, cols, xs, ys, strict=True)]
         warped = np.zeros((src.count + 1, height, width), dtype=src.dtypes[0])
-        reproject(rasterio.band(src, list(src.indexes)), warped, gcps=src.gcps[0], src_crs=gcp_crs, tps=True,
+        # SRC_METHOD asks GDAL for a spline through the points; without it, it fits a polynomial.
+        reproject(pixels, warped, gcps=around, src_crs=dst_crs, SRC_METHOD="GCP_TPS", src_alpha=src.count + 1,
                   dst_transform=grid, dst_crs=dst_crs, dst_alpha=src.count + 1, resampling=Resampling.bilinear)
     no_data = warped[-1] == 0
     if no_data.all():
@@ -261,16 +285,87 @@ def _warp_gcp_scene(fp: str, src, dst_crs, bounds, width: int, height: int):
     return ImageData(np.ma.MaskedArray(warped[:-1], mask=mask.copy()), crs=dst_crs, bounds=(left, bottom, right, top))
 
 
-def _scene_pixel_size(gcps, xs, ys) -> float:
-    """Estimate the size of the pixels of a scene, in the units of the control points given as `xs`, `ys`."""
-    cols = np.array([gcp.col for gcp in gcps])
-    rows = np.array([gcp.row for gcp in gcps])
-    pixels = np.hypot(np.diff(cols), np.diff(rows))
+# Pixels read around the part of a scene that lies under a grid, for the resampling at its edges.
+_WINDOW_MARGIN = 4
+
+# Points of the spline of a scene, along each side of where it meets a grid, that the warp goes through.
+_WARP_POINTS = 13
+
+# Scenes whose spline is kept: finding it for hundreds of control points takes a few milliseconds.
+_PIXEL_FINDERS: OrderedDict = OrderedDict()
+_PIXEL_FINDERS_KEPT = 1024
+_PIXEL_FINDERS_LOCK = threading.Lock()
+
+
+def _pixel_finder(fp: str, src, dst_crs):
+    """Return the `_PixelFinder` of the opened scene `src` in `dst_crs`, None if no control point lies in it."""
+    key = (fp, str(dst_crs))
+    with _PIXEL_FINDERS_LOCK:
+        if key in _PIXEL_FINDERS:
+            _PIXEL_FINDERS.move_to_end(key)
+            return _PIXEL_FINDERS[key]
+    from rasterio.warp import transform as transform_points  # noqa: PLC0415
+
+    gcps, gcp_crs = src.gcps
+    xs, ys = transform_points(gcp_crs, dst_crs, [gcp.x for gcp in gcps], [gcp.y for gcp in gcps])
+    xs, ys = np.asarray(xs), np.asarray(ys)
+    usable = np.isfinite(xs) & np.isfinite(ys)
+    pixels = np.array([(gcp.col, gcp.row) for gcp in gcps], dtype=float)[usable]
+    finder = _PixelFinder(xs[usable], ys[usable], pixels) if usable.sum() >= 3 else None
+    with _PIXEL_FINDERS_LOCK:
+        _PIXEL_FINDERS[key] = finder
+        while len(_PIXEL_FINDERS) > _PIXEL_FINDERS_KEPT:
+            _PIXEL_FINDERS.popitem(last=False)
+    return finder
+
+
+class _PixelFinder:
+    """Where in a scene a place is: a thin plate spline through the control points of the scene.
+
+    The points are taken as they lie in the projection asked for. In longitude and latitude a
+    scene across the antimeridian has points at both ends of the range of longitudes, and near
+    the pole longitudes say little about distances: a spline through those bends the scene.
+    """
+
+    def __init__(self, xs, ys, pixels):
+        """Find the spline that gives `pixels`, as (column, row), at the places `xs`, `ys`."""
+        self.left, self.right, self.bottom, self.top = xs.min(), xs.max(), ys.min(), ys.max()
+        self._centre = np.array([xs.mean(), ys.mean()])
+        self._scale = max(self.right - self.left, self.top - self.bottom, 1.0)
+        self._places = (np.column_stack([xs, ys]) - self._centre) / self._scale
+        count = len(xs)
+        system = np.zeros((count + 3, count + 3))
+        system[:count, :count] = self._bending(self._places)
+        system[:count, count] = system[count, :count] = 1
+        system[:count, count + 1:] = self._places
+        system[count + 1:, :count] = self._places.T
+        targets = np.zeros((count + 3, 2))
+        targets[:count] = pixels
+        self._weights = np.linalg.lstsq(system, targets, rcond=None)[0]
+        self.pixel_size = _scene_pixel_size(pixels, xs, ys)
+
+    def _bending(self, places):
+        """The thin plate kernel between `places` and the control points."""
+        squared = ((places[:, np.newaxis, :] - self._places[np.newaxis, :, :]) ** 2).sum(axis=-1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(squared > 0, 0.5 * squared * np.log(squared), 0.0)
+
+    def __call__(self, xs, ys):
+        """Return the (column, row) in the scene of each of the places `xs`, `ys`."""
+        places = (np.column_stack([xs, ys]) - self._centre) / self._scale
+        count = len(self._places)
+        return (self._bending(places) @ self._weights[:count] + self._weights[count]
+                + places @ self._weights[count + 1:])
+
+
+def _scene_pixel_size(pixels, xs, ys) -> float:
+    """Estimate the size of the pixels of a scene whose `pixels`, as (column, row), lie at the places `xs`, `ys`."""
+    steps = np.hypot(*np.diff(pixels, axis=0).T)
     distances = np.hypot(np.diff(xs), np.diff(ys))
-    usable = (pixels > 0) & np.isfinite(distances)
+    usable = (steps > 0) & np.isfinite(distances)
     if not usable.any():
         return 0.0
-    return float(np.median(distances[usable] / pixels[usable]))
+    return float(np.median(distances[usable] / steps[usable]))
 
 
 def _overview_level(src, scene_pixel_size: float, pixel_size: float) -> int | None:
