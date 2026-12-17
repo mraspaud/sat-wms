@@ -19,6 +19,7 @@ from rio_tiler.models import ImageData
 
 from sat_wms import timings
 from sat_wms.catalogue import Catalogue
+from sat_wms.projections import transformer
 from sat_wms.rendering import RenderOptions, RenderRefusedError
 from sat_wms.tms_registry import get_by_epsg
 from sat_wms.wmts import TileCoord, generate_tile
@@ -68,14 +69,17 @@ class TilePlan:
         return [(int(column), int(row)) for row in tile_rows for column in tile_columns]
 
 
-def plan_tiles(bbox, srid: int, width: int, height: int, max_zoom: int) -> TilePlan | None:
+def plan_tiles(bbox, srid: int, width: int, height: int, max_zoom: int, assets=()) -> TilePlan | None:
     """Plan a map of `width` × `height` pixels over `bbox` from tiles, None if tiles do not suit it.
 
-    They do not when the projection has no tile grid, or when no zoom level up to `max_zoom` has
-    pixels close enough to those of the map: finer maps than the deepest tiles are read from the scenes.
+    They do not when the projection has no tile grid, when no zoom level up to `max_zoom` has
+    pixels close enough to those of the map (finer maps than the deepest tiles are read from the
+    scenes), or when the map and one of its scenes, `assets`, both reach beyond the grid: tiles
+    would leave out what the scene shows there.
     """
     grid = get_by_epsg(srid)
-    if grid is None:
+    if grid is None or not (_inside(grid, bbox, srid, srid) or all(
+            _inside(grid, asset["bbox"], asset["bbox_srid"], srid) for asset in assets)):
         return None
     minx, miny, maxx, maxy = bbox
     pixel_width, pixel_height = (maxx - minx) / width, (maxy - miny) / height
@@ -92,6 +96,17 @@ def plan_tiles(bbox, srid: int, width: int, height: int, max_zoom: int) -> TileP
     return TilePlan(grid=grid, zoom=zoom,
                     columns=np.floor((centres_x - first_tile.left) / cell).astype(np.int64),
                     rows=np.floor((first_tile.top - centres_y) / cell).astype(np.int64))
+
+
+def _inside(grid: morecantile.TileMatrixSet, box, box_srid: int, srid: int) -> bool:
+    """Tell whether `box`, of the projection `box_srid`, lies within the extent of `grid`, of the projection `srid`."""
+    minx, miny, maxx, maxy = box
+    xs = np.array([minx, (minx + maxx) / 2, maxx, maxx, maxx, (minx + maxx) / 2, minx, minx], dtype=float)
+    ys = np.array([miny, miny, miny, (miny + maxy) / 2, maxy, maxy, maxy, (miny + maxy) / 2], dtype=float)
+    if box_srid != srid:
+        xs, ys = transformer(f"EPSG:{box_srid}", f"EPSG:{srid}").transform(xs, ys)
+    extent = grid.xy_bbox
+    return bool(np.all((xs >= extent.left) & (xs <= extent.right) & (ys >= extent.bottom) & (ys <= extent.top)))
 
 
 async def map_from_tiles(

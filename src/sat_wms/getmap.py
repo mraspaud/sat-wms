@@ -106,7 +106,7 @@ async def generate_map(
 
     plan = None
     if assets and config.get("getmap_from_tiles"):
-        plan = plan_tiles(wms.bbox, wms.srid, wms.width, wms.height, options.wmts_max_zoom)
+        plan = plan_tiles(wms.bbox, wms.srid, wms.width, wms.height, options.wmts_max_zoom, assets)
     try:
         if plan is not None:
             # The tiles wait for the render slots they need themselves.

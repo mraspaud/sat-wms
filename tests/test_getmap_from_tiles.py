@@ -10,7 +10,7 @@ from rio_tiler.models import ImageData
 from sat_wms import wmts
 from sat_wms.config import config
 from sat_wms.getmap import generate_map
-from sat_wms.tms_registry import build_registry, get_by_name
+from sat_wms.tms_registry import build_registry, get_by_epsg, get_by_name
 from sat_wms.wmts import TileCoord, generate_tile
 
 GRID = "NorthPolarLAEAEurope"
@@ -32,6 +32,7 @@ class Catalogue:
     def __init__(self, scene):
         """Start with the scene whose file is `scene`, no tile read yet and no tile without data."""
         self.scene = scene
+        self.box = (-1e7, -1e7, 1e7, 1e7)
         self.read = []
         self.without_data = set()
 
@@ -41,7 +42,7 @@ class Catalogue:
 
     async def get_map_assets(self, *_args, **_kwargs):
         """List the scene."""
-        return [{"filename": self.scene, "bbox": (-1e7, -1e7, 1e7, 1e7), "bbox_srid": 3575}]
+        return [{"filename": self.scene, "bbox": self.box, "bbox_srid": 3575}]
 
 
 @pytest.fixture
@@ -159,11 +160,34 @@ async def test_a_map_is_transparent_where_its_tiles_have_no_data(catalogue):
 
 @pytest.mark.asyncio
 async def test_a_map_reaching_beyond_the_grid_is_transparent_there(catalogue):
-    """Left of the first column of the grid there are no tiles: nothing is shown, and nothing fails."""
+    """Left of the first column of the grid there are no tiles, and no scene either: nothing is shown there."""
+    catalogue.box = (-5e6, -5e6, 5e6, 5e6)
     pixels = _pixels(await _map(catalogue, _box(5, -100, 16 * 256, 300, 100), 300, 100))
     assert (pixels[3, :, :100] == 0).all()
     assert (pixels[3, :, 100:] == 255).all()
     np.testing.assert_array_equal(pixels[0, 0, 100:], np.arange(200) % 250)
+
+
+@pytest.mark.asyncio
+async def test_a_map_with_scenes_beyond_the_grid_is_read_from_the_scenes(catalogue, synth_mda):
+    """Tiles would leave out what the scenes show outside the grid."""
+    response = await _map(catalogue, _box(5, -100, 16 * 256, 300, 100), 300, 100)
+    assert catalogue.read == []
+    assert response.status_code in (200, 204)
+
+
+@pytest.mark.asyncio
+async def test_a_map_with_scenes_of_another_projection_beyond_the_grid_is_read_from_the_scenes(catalogue, synth_mda):
+    """The scene is known by its box in another projection than the map, and lies outside the grid of the map."""
+    catalogue.box = (430000, -3064000, 623000, -2697000)  # the Gulf of Bothnia, north of the Estonian grid
+    with config.set(supported_crs=["EPSG:3575", "EPSG:3301"]):
+        build_registry(["EPSG:3575", "EPSG:3301"])
+        grid = get_by_epsg(3301)
+        cell = grid.matrix(0).cellSize
+        left, top = grid.xy_bbox.left, grid.xy_bbox.top + 300 * cell
+        response = await _map(catalogue, (left, top - 400 * cell, left + 256 * cell, top), 256, 400, CRS="EPSG:3301")
+    assert catalogue.read == []
+    assert response.status_code in (200, 204)
 
 
 @pytest.mark.asyncio
