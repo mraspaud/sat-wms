@@ -442,12 +442,14 @@ In `stepped` mode GetCapabilities advertises a **discrete list of timestamps** i
 
 ```xml
 <Dimension name="time" units="ISO8601" default="2026-04-21T10:32:00Z">
-    2026-04-21T10:32:00Z,2026-04-20T10:32:00Z,2026-04-19T10:32:00Z,...
+    2026-04-19T00:00:00Z,2026-04-20T00:00:00Z,2026-04-21T00:00:00Z,2026-04-21T10:32:00Z
 </Dimension>
 ```
 
-- The **first entry** is the exact timestamp of the most recent granule in the database.
-- The remaining `snapshot_count` entries step back by `snapshot_step` from that time.
+- The **last entry**, also the default, is the exact timestamp of the most recent granule in the database.
+- Before it come `snapshot_count` steps, `snapshot_step` apart and counted from midnight UTC. The newest
+  of them is the last one that is not after the most recent granule: with `snapshot_step: 6h` and a
+  granule from 20:18, the steps are 00:00, 06:00, 12:00 and 18:00 of that day.
 
 The client passes one of these times as the `TIME` parameter; the server aggregates `duration` back from that moment (e.g. 48 h).
 
