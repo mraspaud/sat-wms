@@ -54,6 +54,31 @@ def test_compute_snapshot_times_12h_step():
     assert times[3] == latest
 
 
+def test_steps_shorter_than_a_day_reach_up_to_the_latest_data():
+    """With 6-hour steps and data from the evening, the steps of the day are there, not only midnight."""
+    latest = datetime(2026, 12, 17, 20, 18, 6, tzinfo=timezone.utc)
+    times = compute_snapshot_times(latest, timedelta(hours=6), count=4)
+    assert times == [
+        datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 17, 6, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc),
+        latest,
+    ]
+
+
+def test_latest_data_exactly_on_a_step_is_listed_once():
+    """Data from 18:00 sharp with 6-hour steps gives that time once."""
+    latest = datetime(2026, 12, 17, 18, 0, tzinfo=timezone.utc)
+    times = compute_snapshot_times(latest, timedelta(hours=6), count=4)
+    assert times == [
+        datetime(2026, 12, 17, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 17, 6, 0, tzinfo=timezone.utc),
+        datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc),
+        latest,
+    ]
+
+
 def test_parse_end_time_comma_separated_returns_latest():
     """A comma-separated TIME string returns the latest (max) timestamp."""
     result = parse_end_time("2026-04-18T12:00:00Z,2026-04-20T00:00:00Z,2026-04-19T06:00:00Z")

@@ -47,14 +47,16 @@ def floor_dt(dt: datetime, interval_min: int = 10) -> datetime:
 
 
 def compute_snapshot_times(latest: datetime, step: timedelta, count: int) -> list[datetime]:
-    """Return sorted list of snapshot times: midnight-based historical steps + latest.
+    """Return the times a client can ask for in stepped mode, oldest first: `count` steps, then `latest`.
 
-    Historical entries snap to midnight UTC: today's midnight, today's-step, …, today's-(count-1)*step.
-    The result is sorted ascending so the most recent time is last.  Duplicate entries (e.g. when
-    ``latest`` falls exactly on a midnight boundary) are removed.
+    The steps lie `step` apart, counted from midnight UTC of the day of `latest`, and the newest
+    of them is the last one that is not after `latest`: with 6-hour steps and data from 20:18,
+    the steps are 00:00, 06:00, 12:00 and 18:00 of that day. A step that is `latest` itself is
+    given once.
     """
     midnight = latest.replace(hour=0, minute=0, second=0, microsecond=0)
-    snapshots = {midnight - i * step for i in range(count)}
+    newest = midnight + ((latest - midnight) // step) * step
+    snapshots = {newest - i * step for i in range(count)}
     return sorted(snapshots | {latest})
 
 
